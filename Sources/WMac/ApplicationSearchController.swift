@@ -32,6 +32,11 @@ import AppKit
         refresh.setAccessibilityLabel(tr("Refresh applications", "Обновить приложения"))
         scroll.frame = NSRect(x: 12, y: 46, width: 396, height: 328)
         scroll.hasVerticalScroller = true; scroll.drawsBackground = false
+        scroll.backgroundColor = .clear
+        scroll.contentView.drawsBackground = false
+        // The native popover supplies the only material; the result list must not paint an opaque sheet.
+        table.backgroundColor = .clear
+        table.usesAlternatingRowBackgroundColors = false
         let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("application"))
         column.width = 376; table.addTableColumn(column); table.headerView = nil
         table.rowHeight = 48; table.intercellSpacing = NSSize(width: 0, height: 2)
@@ -52,6 +57,7 @@ import AppKit
         if popover.isShown { popover.performClose(nil); return }
         loadViewIfNeeded()
         state.query = ""; search.stringValue = ""; receive(runtime.catalog.snapshot)
+        popover.appearance = button.effectiveAppearance
         popover.show(relativeTo: button.bounds, of: button, preferredEdge: .maxY)
         NSApp.activate(); view.window?.makeKey(); view.window?.makeFirstResponder(search)
         reloadCatalog()

@@ -191,15 +191,15 @@ import AppKit
     private func updateServiceAppearance() {
         // Resolve against the panel, not the HUD material (which can use a different appearance).
         let dark = effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
-        let fill = NSColor(calibratedWhite: dark ? 0.20 : 0.95, alpha: 1)
+        // A light wash over the existing HUD backdrop, not a second opaque surface.
+        let fill = NSColor(calibratedWhite: 1, alpha: dark ? 0.12 : 0.16)
         let foreground = NSColor(calibratedWhite: dark ? 0.96 : 0.13, alpha: 1)
-        let border = NSColor(calibratedWhite: dark ? 0.38 : 0.77, alpha: 1)
+        let divider = foreground.withAlphaComponent(0.18)
         for tile in [launcherTile, utilitiesTile] {
             tile.layer?.backgroundColor = fill.cgColor
-            tile.layer?.borderColor = border.cgColor
-            tile.layer?.borderWidth = 1
+            tile.layer?.borderWidth = 0
         }
-        utilityDivider.layer?.backgroundColor = border.cgColor
+        utilityDivider.layer?.backgroundColor = divider.cgColor
         applications.contentTintColor = foreground
         controls.contentTintColor = foreground
         controls.attributedTitle = NSAttributedString(string: "W", attributes: [
