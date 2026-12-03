@@ -152,10 +152,15 @@ import AppKit
 
     let unknown = Instance(id: InstanceID(pid: 310, startDate: Date(timeIntervalSince1970: 4)),
                            name: "Unnamed", url: nil, bundleID: "")
+    let layoutBeforeUnknown = state.savedLayout
     state.apply([unknown, ia, ibAgain], active: nil)
-    if let moved = state.layoutMovingButton(.instance(unknown.id), toVisibleIndex: 0) { state.setLayout(moved) }
+    check(state.savedLayout == layoutBeforeUnknown, "discovering an unidentifiable process does not add a persistent slot")
+    if let moved = state.layoutMovingButton(.instance(unknown.id), toVisibleIndex: 0) {
+        check(moved.contains(.temporary(unknown.id)), "unidentifiable process has a session-only placement")
+        state.setLayout(moved)
+    } else { check(false, "unidentifiable process has a movable placement") }
     check(state.snapshot.buttons.first?.instance?.id == unknown.id, "unidentifiable processes remain draggable")
-    check(!state.savedLayout.description.contains("310"), "unidentifiable process placement remains in memory only")
+    check(state.savedLayout == layoutBeforeUnknown, "unidentifiable process placement remains in memory only")
 
     // Exercise the serialized mutation path, not just the pure coordinator.
     let editedState = TaskbarCoordinator()
