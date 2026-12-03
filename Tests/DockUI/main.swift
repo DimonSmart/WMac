@@ -45,21 +45,32 @@ import AppKit
             bar.layoutSubtreeIfNeeded()
             let lightFill = bar.launcherTile.layer?.backgroundColor
             let lightText = bar.clock.textColor
-            check(lightFill != nil && lightFill?.alpha == 1 &&
-                  lightFill == bar.utilitiesTile.layer?.backgroundColor,
-                  "light service tiles use an identical opaque fill")
+            check(lightFill != nil && abs((lightFill?.alpha ?? 0) - 0.16) < 0.001 &&
+                  lightFill == bar.utilitiesTile.layer?.backgroundColor &&
+                  bar.launcherTile.layer?.borderWidth == 0 && bar.utilitiesTile.layer?.borderWidth == 0,
+                  "light service tiles share a subtle translucent wash without borders")
             panel.appearance = NSAppearance(named: .darkAqua)
             bar.layoutSubtreeIfNeeded()
             let darkFill = bar.launcherTile.layer?.backgroundColor
-            check(darkFill != nil && darkFill?.alpha == 1 && darkFill != lightFill &&
+            check(darkFill != nil && abs((darkFill?.alpha ?? 0) - 0.12) < 0.001 && darkFill != lightFill &&
                   darkFill == bar.utilitiesTile.layer?.backgroundColor && bar.clock.textColor != lightText,
                   "dark appearance updates both backgrounds and clock foreground")
             bar.applyOpacity(0.35)
             check(bar.launcherTile.layer?.backgroundColor == darkFill &&
                   bar.utilitiesTile.alphaValue == 1 && bar.launcherTile.alphaValue == 1,
-                  "panel opacity cannot fade service tiles")
+                  "panel opacity preserves the translucent service overlay and foreground views")
             bar.applyOpacity(1)
             panel.appearance = nil
+            let launcher = ApplicationSearchController(runtime: runtime)
+            launcher.loadViewIfNeeded()
+            if let scroll = launcher.view.subviews.compactMap({ $0 as? NSScrollView }).first,
+               let table = scroll.documentView as? NSTableView {
+                check(!scroll.drawsBackground && !scroll.contentView.drawsBackground &&
+                      scroll.backgroundColor == .clear && table.backgroundColor == .clear &&
+                      !table.usesAlternatingRowBackgroundColors,
+                      "launcher list and clip view reveal the native popover material")
+                check(table.selectionHighlightStyle != .none, "launcher retains native selection feedback")
+            } else { check(false, "launcher has a native scrollable results table") }
             let original = views.map(\.frame)
             let serviceFrames = [bar.applications, bar.controls, bar.previous, bar.next].map(\.frame) + [bar.clock.frame]
             let center = original[original.count / 2].midX
