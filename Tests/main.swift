@@ -434,6 +434,25 @@ for width: CGFloat in [480, 1440, 1920] {
     check(regions.launcher.maxX <= regions.previous.minX && regions.next.maxX <= regions.clock.minX && regions.clock.maxX <= regions.controls.minX && regions.controls.maxX <= width, "overflow never covers persistent clock or controls at width \(width)")
 }
 check(!PanelRegions(width: 1440, contentWidth: 88).overflow, "short process lists are centered without overflow controls")
+for width: CGFloat in [400, 480, 1440, 1920] {
+    for height: CGFloat in [40, 52, 64] {
+        let regions = PanelRegions(width: width, contentWidth: 4000, height: height)
+        let base = CGFloat(DockMagnificationLayout.baseSize(panelHeight: Double(height)))
+        check(regions.launcher.width == max(36, base) && regions.controls.size == regions.launcher.size &&
+              regions.symbolSize == (base * 0.75).rounded(), "service targets and glyphs scale with panel height \(height)")
+        check(regions.utilities == regions.clock.union(regions.controls) &&
+              regions.utilities.midY == height / 2 && regions.launcher.midY == height / 2,
+              "grouped utility tile and launcher share vertical alignment at \(height)")
+        check(regions.launcher.maxX <= regions.previous.minX && regions.previous.maxX <= regions.apps.minX &&
+              regions.apps.maxX <= regions.next.minX && regions.next.maxX <= regions.utilities.minX &&
+              regions.utilities.maxX <= width && regions.apps.width >= 36,
+              "scaled service tiles and overflow do not overlap at \(width)x\(height)")
+        check(regions.appCorridor.lowerBound == regions.apps.minX && regions.appCorridor.upperBound == regions.apps.maxX,
+              "magnification uses the same reserved corridor as overflow")
+    }
+}
+check(PanelRegions(width: 480, contentWidth: 400, height: 40).clockFontSize <
+      PanelRegions(width: 480, contentWidth: 400, height: 64).clockFontSize, "clock font scales with height")
 try testApplicationUpdates(check)
 try await testUpdateDiskImage(check)
 print("UNIT RESULT failures=\(failures)")
