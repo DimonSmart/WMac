@@ -7,7 +7,7 @@ func tr(_ en: String, _ ru: String) -> String {
 @MainActor final class TaskbarDelegate: NSObject, NSApplicationDelegate {
     let monitor = ProcessMonitor()
     let coordinator = TaskbarCoordinator()
-    let pins = PinStore()
+    let pins: PinStore
     let catalog = ApplicationCatalog()
     lazy var pinMutations = PinMutations(coordinator: coordinator, store: pins)
     private lazy var applicationSearch = ApplicationSearchController(runtime: self)
@@ -37,7 +37,11 @@ func tr(_ en: String, _ ru: String) -> String {
     lazy var windowArrangementShortcuts = WindowArrangementShortcuts(accessibility: accessibility, permissions: permissions)
     private var updateRestartReady = false
     let updates = ApplicationUpdateController()
-    let settings = SettingsController()
+    let settings: SettingsController
+    init(settings: SettingsController = SettingsController(), pins: PinStore = PinStore()) {
+        self.settings = settings; self.pins = pins
+        super.init()
+    }
     let dockVisibility = SystemDockVisibilityService()
     lazy var windowReservation = WindowReservationService(accessibility: accessibility)
     private var dockAttempted = false

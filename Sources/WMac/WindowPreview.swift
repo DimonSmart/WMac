@@ -10,6 +10,8 @@ final class WindowPreviewController {
     private var panel: WindowPreviewPanel?
     private var content: WindowPreviewView?
     private weak var source: NSView?
+    private weak var menuSource: NSView?
+    private var menuCapture: ButtonCapture?
     private var oldTooltip: String?
     private var current: ButtonCapture?
     private var hoverTask: Task<Void, Never>?
@@ -55,15 +57,20 @@ final class WindowPreviewController {
         scheduleClose()
     }
 
-    func menuOpening() { close() }
+    func menuOpening(from source: NSView? = nil, capture: ButtonCapture? = nil) {
+        close()
+        menuSource = source; menuCapture = capture
+    }
 
-    func openExplicit(_ capture: ButtonCapture) {
+    func openExplicit(_ capture: ButtonCapture, source: NSView? = nil) {
+        let preferredSource = source ?? (menuCapture?.button == capture.button && menuCapture?.instance == capture.instance ? menuSource : nil)
+        menuSource = nil; menuCapture = nil
         close()
         // Defer until the native menu has stopped tracking.
         Task { @MainActor [weak self] in
             await Task.yield()
             guard let self else { return }
-            await self.open(capture, source: self.runtime.displays.anchor(for: capture), explicit: true)
+            await self.open(capture, source: preferredSource ?? self.runtime.displays.anchor(for: capture), explicit: true)
         }
     }
 
@@ -82,7 +89,14 @@ final class WindowPreviewController {
         panel != nil && current?.button == capture.button && current?.instance == capture.instance
     }
 
+    func holdsMagnification(in view: NSView) -> Bool {
+        panel != nil && source?.isDescendant(of: view) == true
+    }
     func close() {
+        var ancestor = source
+        while ancestor != nil && !(ancestor is TaskbarView) { ancestor = ancestor?.superview }
+        let bar = ancestor as? TaskbarView
+
         hoverTask?.cancel(); closeTask?.cancel(); imageTask?.cancel(); snapshotTask?.cancel()
         listenerTask?.cancel()
         listenerTask = nil
@@ -102,6 +116,7 @@ final class WindowPreviewController {
         axEnumerationIncomplete = false
         lastEnumerationDiagnostics = nil
         pointerOnPanel = false; pointerOnButton = false
+        bar?.previewClosed()
     }
 
     private func scheduleClose() {

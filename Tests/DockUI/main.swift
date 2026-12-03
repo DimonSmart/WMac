@@ -1,0 +1,151 @@
+import AppKit
+
+@MainActor final class DockUITests: NSObject, NSApplicationDelegate {
+    var runtime: TaskbarDelegate!
+    var panels: [TaskbarPanel] = []
+    var failures = 0
+    func check(_ condition: Bool, _ message: String) {
+        print("\(condition ? "PASS" : "FAIL") DOCK UI \(message)")
+        if !condition { failures += 1 }
+    }
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        Task { await run() }
+    }
+    func run() async {
+        do {
+            let directory = FileManager.default.temporaryDirectory.appendingPathComponent("WMacDockUI-\(UUID())")
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: directory) }
+            let store = SettingsStore(url: directory.appendingPathComponent("settings.json"))
+            var settings = WMacSettings(); settings.height = 52; settings.magnification = 128
+            settings.hoverPreviews = .disabled
+            try await store.save(settings)
+            let controller = SettingsController(store: store)
+            controller.load(); await controller.settled()
+            runtime = TaskbarDelegate(settings: controller, pins: PinStore(url: directory.appendingPathComponent("pins.json")))
+            let apps = NSWorkspace.shared.runningApplications.filter { $0.activationPolicy == .regular && $0.bundleURL != nil }.prefix(9)
+            let pins = apps.map { app in
+                ResolvedPin(pin: Pin(application: AppDefinition(url: app.bundleURL!, bundleID: app.bundleIdentifier ?? "test"), name: app.localizedName ?? "Test"), availability: .available, recoveryNote: nil)
+            }
+            try await runtime.pins.save(pins.map(\.pin))
+            runtime.pinMutations.load(); await runtime.pinMutations.wait()
+            runtime.render()
+            try await Task.sleep(for: .milliseconds(300))
+            let snapshot = runtime.coordinator.snapshot
+            let panel = TaskbarPanel(runtime: runtime); panels.append(panel)
+            let screen = NSScreen.main!.frame
+            panel.setFrame(NSRect(x: screen.midX - 600, y: screen.minY + 100, width: 1200, height: 180), display: true)
+            panel.bar.render(snapshot); panel.orderFront(nil)
+            panel.bar.layoutSubtreeIfNeeded()
+            let bar = panel.bar
+            let views = snapshot.buttons.compactMap { bar.anchor(for: ButtonCapture($0)) }
+            check(views.count == pins.count && views.count >= 5, "real process buttons retain pin identities")
+            let original = views.map(\.frame)
+            let serviceFrames = [bar.applications, bar.controls, bar.previous, bar.next].map(\.frame) + [bar.clock.frame]
+            let center = original[original.count / 2].midX
+            bar.updateMagnification(at: NSPoint(x: center, y: 25))
+            bar.updateMagnification(at: NSPoint(x: -100, y: 300))
+            try await Task.sleep(for: .milliseconds(160))
+            check(views.map(\.frame) == original, "rapid enter-exit cancels a wave before its first frame")
+            bar.updateMagnification(at: NSPoint(x: center, y: 25))
+            try await Task.sleep(for: .milliseconds(160))
+            let expanded = views.map(\.frame)
+            bar.updateMagnification(at: NSPoint(x: -100, y: 300))
+            bar.updateMagnification(at: NSPoint(x: center, y: 25))
+            try await Task.sleep(for: .milliseconds(160))
+            check(views.map(\.frame) == expanded, "rapid re-entry cancels exit without losing magnification")
+            check(expanded.map(\.height).max()! > 120, "icons extend above ordinary panel height without clipping")
+            check(!bar.acceptsPointer(at: NSPoint(x: 10, y: 120)) &&
+                  bar.acceptsPointer(at: NSPoint(x: expanded[expanded.count / 2].midX, y: 100)),
+                  "transparent headroom passes clicks while expanded icons remain interactive")
+            check(serviceFrames == [bar.applications, bar.controls, bar.previous, bar.next].map(\.frame) + [bar.clock.frame], "launcher, clock and overflow controls remain stationary")
+            bar.render(snapshot)
+            check(views.map(\.frame) == expanded, "content and clock refresh preserve active magnification")
+            bar.beginMenu()
+            bar.updateMagnification(at: NSPoint(x: center + 70, y: 25))
+            bar.render(snapshot)
+            check(views.map(\.frame) == expanded, "native menu tracking freezes geometry across content refresh")
+            bar.endMenu()
+            bar.suspendMagnification(true)
+            check(views.map(\.frame) == original, "drag suspension restores original geometry")
+            bar.updateMagnification(at: NSPoint(x: center, y: 25))
+            check(views.map(\.frame) == original, "drag suspension ignores pointer wave updates")
+            bar.suspendMagnification(false)
+            bar.updateMagnification(at: NSPoint(x: -100, y: 300))
+            try await Task.sleep(for: .milliseconds(160))
+            check(views.map(\.frame) == original, "pointer exit restores original geometry")
+            // A second panel must not inherit the first panel's wave.
+            let second = TaskbarPanel(runtime: runtime); panels.append(second)
+            second.setFrame(NSRect(x: 0, y: 400, width: 1200, height: 180), display: true)
+            second.bar.render(snapshot); second.bar.layoutSubtreeIfNeeded()
+            let secondFrames = snapshot.buttons.compactMap { second.bar.anchor(for: ButtonCapture($0))?.frame }
+            bar.updateMagnification(at: NSPoint(x: center, y: 25))
+            try await Task.sleep(for: .milliseconds(160))
+            check(secondFrames == snapshot.buttons.compactMap { second.bar.anchor(for: ButtonCapture($0))?.frame }, "panels keep independent wave state")
+            second.close(); panels.removeLast()
+            // Overflow keeps every pin reachable through the existing scroll geometry.
+            panel.setFrame(NSRect(x: screen.midX - 230, y: screen.minY + 100, width: 460, height: 180), display: true)
+            bar.render(snapshot); bar.layoutSubtreeIfNeeded()
+            check(!bar.previous.isHidden && !bar.next.isHidden, "overflow exposes both scroll controls")
+            for index in snapshot.buttons.indices {
+                let offset = min(max(0, bar.content.frame.width - bar.scroll.contentSize.width), max(0, CGFloat(index) * 44 - 20))
+                bar.scroll.contentView.scroll(to: NSPoint(x: offset, y: 0))
+                bar.render(snapshot)
+                check(bar.anchor(for: ButtonCapture(snapshot.buttons[index]))?.isHidden == false, "overflow can reach icon \(index)")
+            }
+            // Off uses the existing scroll hierarchy and ordinary panel height.
+            controller.edit { $0.magnification = 0 }; await controller.settled()
+            panel.setFrame(NSRect(x: screen.midX - 600, y: screen.minY + 100, width: 1200, height: 52), display: true)
+            bar.render(snapshot); bar.layoutSubtreeIfNeeded()
+            check(views.allSatisfy { $0.superview === bar.content } && !panel.ignoresMouseEvents,
+                  "Off restores scroll hierarchy and ordinary mouse handling")
+            controller.edit { $0.magnification = 128 }; await controller.settled()
+            panel.setFrame(NSRect(x: screen.midX - 600, y: screen.minY + 100, width: 1200, height: 180), display: true)
+            bar.render(snapshot); bar.layoutSubtreeIfNeeded()
+            // Exercise the real preview controller, including its no-AX degradation.
+            runtime.coordinator.apply(runtime.monitor.snapshot, active: nil)
+            let liveSnapshot = runtime.coordinator.snapshot
+            bar.render(liveSnapshot)
+            if let value = liveSnapshot.buttons.first(where: { $0.instance != nil }),
+               let anchor = bar.anchor(for: ButtonCapture(value)), !anchor.isHidden {
+                let point = anchor.convert(NSPoint(x: anchor.bounds.midX, y: 20), to: bar)
+                bar.updateMagnification(at: point)
+                try await Task.sleep(for: .milliseconds(160))
+                let wave = liveSnapshot.buttons.compactMap { bar.anchor(for: ButtonCapture($0))?.frame }
+                runtime.previews.menuOpening(from: anchor, capture: ButtonCapture(value))
+                runtime.previews.openExplicit(ButtonCapture(value))
+                let deadline = Date().addingTimeInterval(2)
+                while !runtime.previews.isShowing(ButtonCapture(value)), Date() < deadline {
+                    try await Task.sleep(for: .milliseconds(50))
+                }
+                check(runtime.previews.holdsMagnification(in: bar), "real preview popup holds its source panel wave")
+                bar.updateMagnification(at: NSPoint(x: -100, y: 300))
+                try await Task.sleep(for: .milliseconds(160))
+                check(wave == liveSnapshot.buttons.compactMap { bar.anchor(for: ButtonCapture($0))?.frame },
+                      "moving from icon into preview preserves expanded geometry")
+                runtime.previews.close()
+                try await Task.sleep(for: .milliseconds(160))
+                check(!runtime.previews.holdsMagnification(in: bar), "closing preview releases magnification hold")
+            } else { check(false, "live process is available for preview geometry check") }
+            runtime.coordinator.apply([], active: nil)
+            bar.render(runtime.coordinator.snapshot)
+            runtime.coordinator.changed = { [weak bar] snapshot in bar?.render(snapshot) }
+            bar.updateMagnification(at: NSPoint(x: center, y: 25))
+            try await Task.sleep(for: .milliseconds(160))
+            if CommandLine.arguments.contains("--interactive") {
+                // Leave the actual AppKit panel available to Computer Use for inspection.
+                print("DOCK UI interactive pid=\(ProcessInfo.processInfo.processIdentifier)")
+                fflush(stdout)
+                return
+            }
+        } catch { check(false, error.localizedDescription) }
+        panels.forEach { $0.close() }
+        print("DOCK UI RESULT failures=\(failures)")
+        exit(failures == 0 ? 0 : 1)
+    }
+}
+let app = NSApplication.shared
+let delegate = DockUITests()
+app.delegate = delegate
+app.setActivationPolicy(.accessory)
+app.run()

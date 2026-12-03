@@ -16,7 +16,7 @@ import Foundation
     neverPreview.hoverPreviews = .disabled
     check(!neverPreview.shouldPreview(4, app: nil), "disabled hover never opens automatically")
 
-    var value = WMacSettings(); value.theme = .dark; value.height = 40; value.opacity = 0.35; value.middleClick = false
+    var value = WMacSettings(); value.theme = .dark; value.height = 40; value.magnification = 128; value.opacity = 0.35; value.middleClick = false
     let a = AppDefinition(url: URL(fileURLWithPath: "/Applications/A.app"), bundleID: "a")
     let b = AppDefinition(url: URL(fileURLWithPath: "/Applications/B.app"), bundleID: "a")
     value.dockGuidanceSeen = true; value.hideSystemDock = true; value.reserveTaskbarSpace = true
@@ -57,6 +57,20 @@ import Foundation
     await controller.settled()
     let restarted = try await store.load()
     check(controller.value == restarted && restarted.height == 64 && !restarted.middleClick && restarted.theme == .light && publications == 4, "queued settings changes publish after save and propagate complete snapshots")
+    for version in 1...5 {
+        let old = version == 1 ? #"{"version":1,"allDisplays":true,"height":52,"middleClick":true}"#
+            : "{\"version\":\(version),\"settings\":{\"height\":52}}"
+        try Data(old.utf8).write(to: url)
+        let migrated = try await store.load()
+        check(migrated.magnification == 0, "settings v\(version) without magnification migrate with effect Off")
+    }
+    for invalid in [-1.0, 28, 129, Double.infinity, Double.nan] {
+        var bad = WMacSettings(); bad.magnification = invalid
+        do { _ = try bad.validated(); check(false, "invalid magnification rejected") }
+        catch { check(true, "invalid magnification rejected") }
+    }
+    var growing = WMacSettings(); growing.magnification = 29; growing.height = 64
+    check(growing.maximumIconSize == 45, "height adjustment keeps enabled maximum above base icon size")
     let state = TaskbarCoordinator()
     let pin = ResolvedPin(pin: Pin(application: a, name: "A"), availability: .available, recoveryNote: nil)
     let one = Instance(id: InstanceID(pid: 17, startDate: Date()), name: "A", url: a.url, bundleID: a.bundleID)

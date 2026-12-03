@@ -1,6 +1,16 @@
 import AppKit
 import ServiceManagement
 
+/// Keep the active slider alive while settings updates rebuild other controls.
+@MainActor private final class LiveSettingsSlider: NSSlider {
+    var trackingChanged: ((Bool) -> Void)?
+    override func mouseDown(with event: NSEvent) {
+        trackingChanged?(true)
+        super.mouseDown(with: event)
+        trackingChanged?(false)
+    }
+}
+
 /// Observes OS state; persistence never claims login registration succeeded.
 @MainActor final class LoginItemService {
     private(set) var error: String?
@@ -64,7 +74,9 @@ import ServiceManagement
         b.perform = { [weak b] in action(b?.state == .on) }; b.isEnabled = runtime.settings.ready
         stack.addArrangedSubview(b)
     }
+    private var sliderTracking = false
     func refresh() {
+        guard !sliderTracking else { return }
         let focused = (window?.firstResponder as? NSView)?.identifier
         let selected = tabs.selectedTabViewItem.map { tabs.indexOfTabViewItem($0) } ?? 0
         let scrollPositions = tabs.tabViewItems.map { ($0.view as? NSScrollView)?.contentView.bounds.origin ?? .zero }
@@ -124,12 +136,27 @@ import ServiceManagement
         button(general, tr("Reset settings…", "Сбросить настройки…")) { [weak self] in self?.confirmReset(recovery: false) }
         let appearance = section(tr("Appearance", "Вид"))
         appearance.addArrangedSubview(text(tr("Panel height: \(Int(value.height)) pt", "Высота панели: \(Int(value.height)) пт")))
-        let height = NSSlider(value: value.height, minValue: 40, maxValue: 64, target: self, action: #selector(heightChanged(_:)))
-        height.identifier = NSUserInterfaceItemIdentifier("height"); height.isContinuous = false; height.numberOfTickMarks = 25; height.allowsTickMarkValuesOnly = true; height.setAccessibilityLabel(tr("Panel height", "Высота панели")); height.widthAnchor.constraint(equalToConstant: 380).isActive = true; appearance.addArrangedSubview(height)
+        let height = LiveSettingsSlider(value: value.height, minValue: 40, maxValue: 64, target: self, action: #selector(heightChanged(_:)))
+        height.identifier = NSUserInterfaceItemIdentifier("height"); height.isContinuous = true; height.numberOfTickMarks = 25; height.allowsTickMarkValuesOnly = true; height.setAccessibilityLabel(tr("Panel height", "Высота панели")); height.widthAnchor.constraint(equalToConstant: 380).isActive = true; appearance.addArrangedSubview(height)
+        let base = DockMagnificationLayout.baseSize(panelHeight: value.height)
+        let magnificationLabel = value.magnification == 0 ? tr("Off", "Выкл.") : "\(Int(value.maximumIconSize)) pt"
+        appearance.addArrangedSubview(text(tr("Magnification: \(magnificationLabel)", "Увеличение: \(magnificationLabel)")))
+        let magnification = LiveSettingsSlider(value: value.magnification == 0 ? base : value.maximumIconSize, minValue: base, maxValue: 128, target: self, action: #selector(magnificationChanged(_:)))
+        magnification.identifier = NSUserInterfaceItemIdentifier("magnification")
+        magnification.isContinuous = true
+        magnification.setAccessibilityLabel(tr("Magnification (Off to 128 pt)", "Увеличение (Выкл. — 128 пт)"))
+        magnification.widthAnchor.constraint(equalToConstant: 380).isActive = true
+        appearance.addArrangedSubview(magnification)
         let theme = NSPopUpButton(); theme.identifier = NSUserInterfaceItemIdentifier("theme"); theme.addItems(withTitles: [tr("System", "Системная"), tr("Light", "Светлая"), tr("Dark", "Тёмная")]); theme.selectItem(at: WMacSettings.Theme.allCases.firstIndex(of: value.theme) ?? 0); theme.target = self; theme.action = #selector(themeChanged(_:)); theme.setAccessibilityLabel(tr("Appearance", "Оформление")); appearance.addArrangedSubview(theme)
         appearance.addArrangedSubview(text(tr("Background opacity: \(Int(value.opacity * 100))% (35–100%). Labels appear in tooltips.", "Непрозрачность фона: \(Int(value.opacity * 100))% (35–100%). Подписи — в подсказках.")))
         let opacity = NSSlider(value: value.opacity, minValue: 0.35, maxValue: 1, target: self, action: #selector(opacityChanged(_:))); opacity.identifier = NSUserInterfaceItemIdentifier("opacity"); opacity.isContinuous = false; opacity.widthAnchor.constraint(equalToConstant: 380).isActive = true; opacity.setAccessibilityLabel(tr("Background opacity", "Непрозрачность фона")); appearance.addArrangedSubview(opacity)
-        for control in [height as NSControl, theme, opacity] { control.isEnabled = runtime.settings.ready }
+        for slider in [height, magnification] {
+            slider.trackingChanged = { [weak self] tracking in
+                self?.sliderTracking = tracking
+                if !tracking { self?.refresh() }
+            }
+        }
+        for control in [height as NSControl, magnification, theme, opacity] { control.isEnabled = runtime.settings.ready }
         let behavior = section(tr("Behavior", "Поведение"))
         behavior.addArrangedSubview(text(tr("Shift-click always requests a new independent instance.", "Shift + клик всегда запрашивает новый независимый экземпляр.")))
         toggle(behavior, tr("Middle-click requests a new instance", "Средний клик запрашивает новый экземпляр"), value.middleClick) { [weak self] on in self?.runtime.settings.edit { $0.middleClick = on } }
@@ -210,6 +237,10 @@ import ServiceManagement
         let selection: AppHoverPreviewMode? = sender.indexOfSelectedItem == 1 ? .always :
             (sender.indexOfSelectedItem == 2 ? .disabled : nil)
         runtime.settings.edit { $0.setHoverOverride(selection, for: app) }
+    }
+    @objc private func magnificationChanged(_ sender: NSSlider) {
+        let value = sender.doubleValue <= sender.minValue + 0.5 ? 0 : max(sender.minValue + 1, sender.doubleValue.rounded())
+        runtime.settings.edit { $0.magnification = value }
     }
     @objc private func heightChanged(_ sender: NSSlider) { let v = sender.doubleValue; runtime.settings.edit { $0.height = v } }
     @objc private func themeChanged(_ sender: NSPopUpButton) { let v = WMacSettings.Theme.allCases[sender.indexOfSelectedItem]; runtime.settings.edit { $0.theme = v } }

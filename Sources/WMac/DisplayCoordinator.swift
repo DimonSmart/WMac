@@ -26,6 +26,7 @@ struct MenuCommand { let capture: ButtonCapture; let action: String }
                let width = Double(CommandLine.arguments[index + 1]), width >= 400 {
                 frame.size.width = min(frame.width, width); frame.origin.x = layout.frame.midX - frame.width / 2
             }
+            if runtime.settings.value.magnification > 0 { frame.size.height += 128 }
             panel.appearance = runtime.settings.value.theme == .system ? nil : NSAppearance(named: runtime.settings.value.theme == .dark ? .darkAqua : .aqua)
             panel.bar.applyOpacity(runtime.settings.value.opacity)
             panel.setFrame(frame, display: true)

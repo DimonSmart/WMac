@@ -8,8 +8,10 @@ import AppKit
         isReleasedWhenClosed = false; isFloatingPanel = true; level = .floating
         collectionBehavior = [.canJoinAllSpaces, .fullScreenNone, .stationary, .ignoresCycle]
         hidesOnDeactivate = false; isOpaque = false; backgroundColor = .clear; hasShadow = true
+        acceptsMouseMovedEvents = true
         contentView = bar; setAccessibilityLabel("WMac!")
     }
+    override func close() { bar.stopMonitoring(); super.close() }
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
 }
@@ -26,6 +28,119 @@ import AppKit
     private var buttons: [TaskbarButtonID: ProcessButton] = [:]
     private let insertionMarker = NSView()
     private var applicationItemPitch: CGFloat = 44
+    private var orderedIDs: [TaskbarButtonID] = []
+    private var pointerX: CGFloat?
+    private var strength: CGFloat = 0
+    private var animation: Task<Void, Never>?
+    private var tracking: NSTrackingArea?
+    private var localMonitor: Any?
+    private var globalMonitor: Any?
+    private var scrollObserver: NSObjectProtocol?
+    private weak var hovered: ProcessButton?
+    private var suspended = false
+    private var menuDepth = 0
+    private var panelHeight: CGFloat { CGFloat(runtime.settings.value.height) }
+    private var baseSize: CGFloat { CGFloat(DockMagnificationLayout.baseSize(panelHeight: Double(panelHeight))) }
+    private var enabled: Bool { runtime.settings.value.magnification > 0 }
+    private var barRect: NSRect { NSRect(x: 0, y: 0, width: bounds.width, height: panelHeight) }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let tracking { removeTrackingArea(tracking) }
+        tracking = NSTrackingArea(rect: bounds, options: [.activeAlways, .mouseEnteredAndExited, .mouseMoved], owner: self)
+        addTrackingArea(tracking!)
+    }
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if let localMonitor { NSEvent.removeMonitor(localMonitor); self.localMonitor = nil }
+        if let globalMonitor { NSEvent.removeMonitor(globalMonitor); self.globalMonitor = nil }
+        guard window != nil else { return }
+        localMonitor = NSEvent.addLocalMonitorForEvents(matching: [.mouseMoved, .leftMouseDown, .rightMouseDown, .leftMouseDragged, .rightMouseDragged]) { [weak self] event in
+            self?.pointerMoved(); return event
+        }
+        globalMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.mouseMoved, .leftMouseDown, .rightMouseDown, .leftMouseDragged, .rightMouseDragged]) { [weak self] _ in
+            // AppKit delivers event monitor handlers on the main thread.
+            MainActor.assumeIsolated { self?.pointerMoved() }
+        }
+    }
+    override func mouseMoved(with event: NSEvent) { pointerMoved() }
+    override func mouseEntered(with event: NSEvent) { pointerMoved() }
+    override func mouseExited(with event: NSEvent) { pointerMoved() }
+    private func pointerMoved() {
+        guard let window, window.isVisible else { return }
+        let point = convert(window.convertPoint(fromScreen: NSEvent.mouseLocation), from: nil)
+        updateClickThrough()
+        updateMagnification(at: point)
+    }
+    /// Accepts coordinates in the original panel space, independent of button frames.
+    func updateMagnification(at point: NSPoint) {
+        guard menuDepth == 0, !suspended else { return }
+        let icon = orderedIDs.compactMap { buttons[$0] }.first { !$0.isHidden && $0.convert($0.bounds, to: self).contains(point) }
+        let inApps = scroll.frame.contains(point) || (enabled && icon != nil)
+        if inApps {
+            pointerX = point.x
+            setStrength(1)
+            updateGeometry()
+        } else if !runtime.previews.holdsMagnification(in: self) {
+            setStrength(0)
+        }
+        if hovered !== icon {
+            if let hovered { runtime.previews.exited(hovered) }
+            hovered = icon
+            icon?.previewEntered()
+        }
+    }
+    func previewClosed() { pointerMoved() }
+    func beginMenu() { menuDepth += 1; animation?.cancel(); animation = nil }
+    func endMenu() { menuDepth = max(0, menuDepth - 1); pointerMoved() }
+    func suspendMagnification(_ value: Bool) {
+        suspended = value
+        if value { animation?.cancel(); animation = nil; strength = 0; pointerX = nil; updateGeometry() }
+        else { pointerMoved() }
+    }
+    private func setStrength(_ target: CGFloat) {
+        guard enabled else { animation?.cancel(); animation = nil; strength = 0; return }
+        // Do not restart the same transition, but always cancel an opposite one,
+        // including a rapid reversal before its first animation frame.
+        if animationTarget == target, animation != nil { return }
+        animation?.cancel(); animation = nil; animationTarget = target
+        guard strength != target else { return }
+        if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            strength = target; updateGeometry(); animation = nil; return
+        }
+        let start = strength
+        animation = Task { @MainActor [weak self] in
+            let began = ProcessInfo.processInfo.systemUptime
+            while !Task.isCancelled, let self {
+                let t = min(1, (ProcessInfo.processInfo.systemUptime - began) / 0.12)
+                let eased = t * t * (3 - 2 * t)
+                self.strength = start + (target - start) * eased
+                self.updateGeometry()
+                if t >= 1 { self.animation = nil; break }
+                try? await Task.sleep(for: .milliseconds(8))
+            }
+        }
+    }
+    private var animationTarget: CGFloat = 0
+    private var documentPadding: CGFloat {
+        enabled && !previous.isHidden ? min(96, scroll.frame.width / 4) : 0
+    }
+    func stopMonitoring() {
+        animation?.cancel(); animation = nil
+        if let localMonitor { NSEvent.removeMonitor(localMonitor); self.localMonitor = nil }
+        if let globalMonitor { NSEvent.removeMonitor(globalMonitor); self.globalMonitor = nil }
+        if let scrollObserver { NotificationCenter.default.removeObserver(scrollObserver); self.scrollObserver = nil }
+    }
+    private func updateClickThrough() {
+        guard let window else { return }
+        let point = convert(window.convertPoint(fromScreen: NSEvent.mouseLocation), from: nil)
+        window.ignoresMouseEvents = !acceptsPointer(at: point)
+    }
+    func acceptsPointer(at point: NSPoint) -> Bool {
+        !enabled || barRect.contains(point) || buttons.values.contains {
+            !$0.isHidden && $0.convert($0.bounds, to: self).contains(point)
+        }
+    }
     func applyOpacity(_ opacity: Double) {
         // Tint the backing material only; text, icons and hit targets stay opaque.
         backdrop.alphaValue = opacity
@@ -33,10 +148,11 @@ import AppKit
     init(runtime: TaskbarDelegate) {
         self.runtime = runtime; super.init(frame: .zero)
         registerForDraggedTypes([.fileURL, buttonDragType])
-        backdrop.frame = bounds; backdrop.autoresizingMask = [.width, .height]
+        backdrop.frame = barRect
+        backdrop.wantsLayer = true; backdrop.layer?.cornerRadius = 12; backdrop.layer?.masksToBounds = true
         backdrop.material = .hudWindow; backdrop.blendingMode = .behindWindow; backdrop.state = .active
         addSubview(backdrop)
-        wantsLayer = true; layer?.cornerRadius = 12; layer?.masksToBounds = true
+        wantsLayer = true; layer?.cornerRadius = 12; layer?.masksToBounds = false
         scroll.drawsBackground = false; scroll.documentView = content; scroll.hasHorizontalScroller = false; scroll.horizontalScrollElasticity = .allowed
         addSubview(scroll); addSubview(clock)
         insertionMarker.wantsLayer = true
@@ -50,39 +166,100 @@ import AppKit
         controls.action = #selector(showControls); controls.setAccessibilityLabel(tr("WMac controls", "Управление WMac"))
         previous.action = #selector(back); previous.setAccessibilityLabel(tr("Scroll applications left", "Прокрутить приложения влево"))
         next.action = #selector(forward); next.setAccessibilityLabel(tr("Scroll applications right", "Прокрутить приложения вправо"))
+        scroll.contentView.postsBoundsChangedNotifications = true
+        scrollObserver = NotificationCenter.default.addObserver(forName: NSView.boundsDidChangeNotification, object: scroll.contentView, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.updateGeometry() }
+        }
         clock.alignment = .center; clock.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular); clock.maximumNumberOfLines = 2
     }
     required init?(coder: NSCoder) { fatalError() }
-    override func layout() { super.layout(); place() }
+    override func layout() { super.layout(); place(); updateGeometry() }
     func render(_ snapshot: TaskbarSnapshot) {
         let ids = Set(snapshot.buttons.map(\.id))
         for (id, button) in buttons where !ids.contains(id) { button.removeFromSuperview(); buttons[id] = nil }
-        let iconSize = min(CGFloat(44), max(CGFloat(28), 28 + (bounds.height - 40) * CGFloat(2) / CGFloat(3)))
-        let buttonWidth = max(CGFloat(36), iconSize + 4)
-        applicationItemPitch = max(44, buttonWidth + 4)
-        for (index, value) in snapshot.buttons.enumerated() {
+        orderedIDs = snapshot.buttons.map(\.id)
+        for value in snapshot.buttons {
             let button = buttons[value.id] ?? ProcessButton(runtime: runtime)
-            buttons[value.id] = button; if button.superview == nil { content.addSubview(button) }
-            let targetHeight = max(36, bounds.height - 8)
-            button.frame = NSRect(x: CGFloat(index) * applicationItemPitch, y: max(0, (bounds.height - 4 - targetHeight) / 2), width: buttonWidth, height: targetHeight)
-            button.update(value, iconSize: iconSize)
+            buttons[value.id] = button
+            let parent = enabled ? self : content
+            if button.superview !== parent { button.removeFromSuperview(); parent.addSubview(button) }
+            button.update(value)
         }
-        content.setFrameSize(NSSize(width: CGFloat(snapshot.buttons.count) * applicationItemPitch, height: max(36, bounds.height - 4)))
         let format = DateFormatter(); format.dateStyle = .short; format.timeStyle = .short
         clock.stringValue = format.string(from: Date()).replacingOccurrences(of: ", ", with: "\n")
-        place()
+        place(); updateGeometry()
     }
     func anchor(for capture: ButtonCapture) -> NSView? { buttons[capture.button] }
     private func place() {
-        let regions = PanelRegions(width: bounds.width, contentWidth: content.frame.width, height: bounds.height)
+        backdrop.frame = barRect
+        applicationItemPitch = max(44, max(36, baseSize + 4) + 4)
+        let width = CGFloat(orderedIDs.count) * applicationItemPitch
+        let regions = PanelRegions(width: bounds.width, contentWidth: width, height: panelHeight)
         applications.frame = regions.launcher
         controls.frame = regions.controls; clock.frame = regions.clock
         scroll.frame = regions.apps; previous.frame = regions.previous; next.frame = regions.next
         previous.isHidden = !regions.overflow; next.isHidden = !regions.overflow
-
+        // Give overflow rows room for a useful wave while retaining scroll access
+        // to the very first and last item.
+        let padding: CGFloat = enabled && regions.overflow ? min(96, scroll.frame.width / 4) : 0
+        scroll.horizontalScrollElasticity = enabled ? .none : .allowed
+        content.setFrameSize(NSSize(width: width + padding * 2, height: max(36, panelHeight - 4)))
+        let limit = max(0, content.frame.width - scroll.contentSize.width)
+        if scroll.contentView.bounds.minX > limit { scroll.contentView.scroll(to: NSPoint(x: limit, y: 0)) }
+        if !enabled { window?.ignoresMouseEvents = false }
     }
-    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation { draggingUpdated(sender) }
+    private func updateGeometry() {
+        guard menuDepth == 0 else { return }
+        let targetHeight = max(36, panelHeight - 8)
+        let buttonY = max(0, (panelHeight - 4 - targetHeight) / 2) + (enabled ? scroll.frame.minY : 0)
+        let iconBottom = buttonY + (targetHeight - baseSize) / 2
+        let rawWidth = CGFloat(orderedIDs.count) * applicationItemPitch
+        let regions = PanelRegions(width: bounds.width, contentWidth: rawWidth, height: panelHeight)
+        let padding: CGFloat = enabled && regions.overflow ? min(96, scroll.frame.width / 4) : 0
+        let offset = scroll.contentView.bounds.minX
+        let buttonWidth = max(36, baseSize + 4)
+        var visible: [(ProcessButton, CGFloat)] = []
+        for (index, id) in orderedIDs.enumerated() {
+            guard let button = buttons[id] else { continue }
+            let x = CGFloat(index) * applicationItemPitch + padding
+            if !enabled {
+                button.isHidden = false
+                button.frame = NSRect(x: x, y: buttonY, width: buttonWidth, height: targetHeight)
+                button.setGeometry(iconSize: baseSize, bottom: (targetHeight - baseSize) / 2)
+            } else {
+                let left = scroll.frame.minX + x - offset + (buttonWidth - baseSize) / 2
+                // Whole base icons only: no clip view may cut off enlarged images.
+                let corridorLeft = regions.overflow ? scroll.frame.minX + padding / 2 : 88
+                let corridorRight = regions.overflow ? scroll.frame.maxX - padding / 2 : max(124, regions.clock.minX - 44)
+                button.isHidden = left < corridorLeft || left + baseSize > corridorRight
+                if !button.isHidden { visible.append((button, left)) }
+            }
+        }
+        guard enabled else { return }
+        let corridor = CGFloat(88)...max(CGFloat(124), regions.clock.minX - 44)
+        let geometry = DockMagnificationLayout.calculate(origins: visible.map { $0.1 }, baseSize: baseSize,
+            maximumSize: CGFloat(runtime.settings.value.maximumIconSize), pitch: applicationItemPitch,
+            pointer: suspended ? nil : pointerX, strength: strength, corridor: corridor)
+        for ((button, _), item) in zip(visible, geometry) {
+            // Base target is at least 36pt; expanded target follows actual pixels.
+            let width = max(36, item.size + 4)
+            button.frame = NSRect(x: item.x - (width - item.size) / 2, y: buttonY,
+                                  width: width, height: max(targetHeight, iconBottom - buttonY + item.size + 2))
+            button.setGeometry(iconSize: item.size, bottom: iconBottom - buttonY)
+        }
+        updateClickThrough()
+    }
+    override func scrollWheel(with event: NSEvent) {
+        if enabled { move(abs(event.scrollingDeltaX) > abs(event.scrollingDeltaY) ? -event.scrollingDeltaX : -event.scrollingDeltaY) }
+        else { super.scrollWheel(with: event) }
+    }
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+        suspendMagnification(true)
+        runtime.previews.close()
+        return draggingUpdated(sender)
+    }
     override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
+        suspendMagnification(true)
         let operation = dragOperation(sender)
         insertionMarker.isHidden = true
         if operation == .move {
@@ -92,18 +269,18 @@ import AppKit
                 if point.x > scroll.frame.maxX - 20 { move(applicationItemPitch) }
                 let target = content.convert(sender.draggingLocation, from: nil)
                 let slot = min(runtime.coordinator.snapshot.buttons.count,
-                               max(0, Int(floor((target.x + applicationItemPitch / 2) / applicationItemPitch))))
-                let edge = content.convert(NSPoint(x: CGFloat(slot) * applicationItemPitch, y: 0), to: self).x
+                               max(0, Int(floor((target.x - documentPadding + applicationItemPitch / 2) / applicationItemPitch))))
+                let edge = content.convert(NSPoint(x: documentPadding + CGFloat(slot) * applicationItemPitch, y: 0), to: self).x
                 if edge >= scroll.frame.minX && edge <= scroll.frame.maxX {
-                    insertionMarker.frame = NSRect(x: edge - 1.5, y: 6, width: 3, height: max(0, bounds.height - 12))
+                    insertionMarker.frame = NSRect(x: edge - 1.5, y: 6, width: 3, height: max(0, panelHeight - 12))
                     insertionMarker.isHidden = false
                 }
             }
         }
         return operation
     }
-    override func draggingExited(_ sender: NSDraggingInfo?) { insertionMarker.isHidden = true }
-    override func concludeDragOperation(_ sender: NSDraggingInfo?) { insertionMarker.isHidden = true }
+    override func draggingExited(_ sender: NSDraggingInfo?) { insertionMarker.isHidden = true; suspendMagnification(false) }
+    override func concludeDragOperation(_ sender: NSDraggingInfo?) { insertionMarker.isHidden = true; suspendMagnification(false) }
     private func dragOperation(_ sender: NSDraggingInfo) -> NSDragOperation {
         if let source = sender.draggingSource as? ProcessButton, source.runtime === runtime,
            let capture = source.draggedButton, runtime.valid(capture) { return .move }
@@ -115,11 +292,12 @@ import AppKit
     }
     override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
         insertionMarker.isHidden = true
+        defer { suspendMagnification(false) }
         runtime.previews.close()
         if dragOperation(sender) == .move, let source = sender.draggingSource as? ProcessButton,
            let capture = source.draggedButton {
             let point = content.convert(sender.draggingLocation, from: nil)
-            let index = Int(floor((max(0, point.x) + applicationItemPitch / 2) / applicationItemPitch))
+            let index = Int(floor((max(0, point.x - documentPadding) + applicationItemPitch / 2) / applicationItemPitch))
             runtime.moveButton(capture, to: index)
             return true
         }
@@ -133,9 +311,10 @@ import AppKit
         // Immediate scrolling respects Reduce Motion without an animation branch.
         let x = min(max(0, content.frame.width - scroll.contentSize.width), max(0, scroll.contentView.bounds.minX + distance))
         scroll.contentView.scroll(to: NSPoint(x: x, y: 0)); scroll.reflectScrolledClipView(scroll.contentView)
+        updateGeometry()
     }
     @objc private func showApplications() { runtime.showApplications(from: applications) }
-    @objc private func showControls() { runtime.previews.menuOpening(); runtime.controlsMenu().popUp(positioning: nil, at: NSPoint(x: 0, y: controls.bounds.maxY), in: controls) }
+    @objc private func showControls() { beginMenu(); defer { endMenu() }; runtime.previews.menuOpening(); runtime.controlsMenu().popUp(positioning: nil, at: NSPoint(x: 0, y: controls.bounds.maxY), in: controls) }
 }
 private let buttonDragType = NSPasteboard.PasteboardType("app.wmac.button")
 
@@ -145,7 +324,6 @@ private let buttonDragType = NSPasteboard.PasteboardType("app.wmac.button")
     private var iconSource: NSImage?
     private var displayedIconSize: CGFloat = 0
     private(set) var draggedButton: ButtonCapture?
-    private var hoverArea: NSTrackingArea?
     init(runtime: TaskbarDelegate) {
         self.runtime = runtime; super.init(frame: .zero)
         target = self; action = #selector(pressed); imagePosition = .imageOnly; imageScaling = .scaleProportionallyDown
@@ -154,24 +332,20 @@ private let buttonDragType = NSPasteboard.PasteboardType("app.wmac.button")
         setAccessibilityCustomActions([NSAccessibilityCustomAction(name: tr("Show actions", "Показать действия"), handler: { [weak self] in self?.accessibilityPerformShowMenu() ?? false })])
     }
     required init?(coder: NSCoder) { fatalError() }
-    override func updateTrackingAreas() {
-        super.updateTrackingAreas()
-        if let hoverArea { removeTrackingArea(hoverArea) }
-        hoverArea = NSTrackingArea(rect: .zero, options: [.activeAlways, .mouseEnteredAndExited, .inVisibleRect], owner: self, userInfo: nil)
-        addTrackingArea(hoverArea!)
+    private var bar: TaskbarView? {
+        var parent = superview
+        while let view = parent { if let bar = view as? TaskbarView { return bar }; parent = view.superview }
+        return nil
     }
-    override func mouseEntered(with event: NSEvent) {
-        if let capture { runtime.previews.entered(self, capture: capture) }
+    private var iconBottom: CGFloat = 0
+    func previewEntered() { if let capture { runtime.previews.entered(self, capture: capture) } }
+    func setGeometry(iconSize: CGFloat, bottom: CGFloat) {
+        displayedIconSize = iconSize; iconBottom = bottom; needsDisplay = true
     }
-    override func mouseExited(with event: NSEvent) { runtime.previews.exited(self) }
-    func update(_ value: TaskbarButton, iconSize: CGFloat) {
+    func update(_ value: TaskbarButton) {
         capture = ButtonCapture(value)
         let source = runtime.image(value)
-        if source !== iconSource || displayedIconSize != iconSize {
-            let resized = source.copy() as? NSImage
-            resized?.size = NSSize(width: iconSize, height: iconSize)
-            image = resized; iconSource = source; displayedIconSize = iconSize
-        }
+        if source !== iconSource { image = source; iconSource = source }
         let pending = runtime.pendingCount(value.application)
         let label = (value.availability == .missing ? tr("Application not found: ", "Приложение не найдено: ") : "") + value.name + (value.ordinal.map { tr(" — instance \($0)", " — экземпляр \($0)") } ?? "") + (value.instance.map { " — PID \($0.id.pid)" } ?? "")
         let hint = label + (runtime.windowTitle(value.instance?.id).map { " — " + $0 } ?? "") + (pending > 0 ? tr(" — pending: \(pending)", " — ожидание: \(pending)") : "")
@@ -182,7 +356,11 @@ private let buttonDragType = NSPasteboard.PasteboardType("app.wmac.button")
         title = value.instance != nil ? "•" : ""; needsDisplay = true
     }
     override func draw(_ dirtyRect: NSRect) {
-        super.draw(dirtyRect)
+        iconSource?.draw(in: NSRect(x: (bounds.width - displayedIconSize) / 2,
+                                  y: isFlipped ? bounds.height - iconBottom - displayedIconSize : iconBottom,
+                                  width: displayedIconSize, height: displayedIconSize),
+                         from: .zero, operation: .sourceOver, fraction: isEnabled ? 1 : 0.5,
+                         respectFlipped: true, hints: [.interpolation: NSImageInterpolation.high])
         if let capture {
             let pending = runtime.pendingCount(capture.application)
             if capture.instance != nil || pending > 0 {
@@ -211,6 +389,7 @@ private let buttonDragType = NSPasteboard.PasteboardType("app.wmac.button")
         if dragEvent != nil {
             runtime.previews.close()
             guard runtime.valid(captured) else { return }
+            bar?.suspendMagnification(true)
             draggedButton = captured
             let writer = NSPasteboardItem(); writer.setString(String(describing: captured.button), forType: buttonDragType)
             let item = NSDraggingItem(pasteboardWriter: writer)
@@ -219,14 +398,15 @@ private let buttonDragType = NSPasteboard.PasteboardType("app.wmac.button")
         } else if released { runtime.click(captured, new: event.modifierFlags.contains(.shift)) }
     }
     func draggingSession(_ session: NSDraggingSession, sourceOperationMaskFor context: NSDraggingContext) -> NSDragOperation { context == .withinApplication ? .move : [] }
-    func draggingSession(_ session: NSDraggingSession, endedAt screenPoint: NSPoint, operation: NSDragOperation) { draggedButton = nil }
+    func draggingSession(_ session: NSDraggingSession, endedAt screenPoint: NSPoint, operation: NSDragOperation) { draggedButton = nil; bar?.suspendMagnification(false) }
     override func keyDown(with event: NSEvent) {
         if event.keyCode == 109 && event.modifierFlags.contains(.shift) { _ = accessibilityPerformShowMenu() }
         else { super.keyDown(with: event) }
     }
     override func accessibilityPerformShowMenu() -> Bool {
         guard let capture else { return false }
-        runtime.previews.menuOpening()
+        bar?.beginMenu(); defer { bar?.endMenu() }
+        runtime.previews.menuOpening(from: self, capture: capture)
         runtime.contextMenu(capture).popUp(positioning: nil, at: NSPoint(x: 0, y: bounds.maxY), in: self)
         return true
     }
@@ -235,8 +415,8 @@ private let buttonDragType = NSPasteboard.PasteboardType("app.wmac.button")
     }
     override func otherMouseUp(with event: NSEvent) {}
     override func menu(for event: NSEvent) -> NSMenu? {
-        runtime.previews.menuOpening()
+        runtime.previews.menuOpening(from: self, capture: capture)
         return capture.map { runtime.contextMenu($0) }
     }
-    override func rightMouseDown(with event: NSEvent) { if let menu = menu(for: event) { NSMenu.popUpContextMenu(menu, with: event, for: self) } }
+    override func rightMouseDown(with event: NSEvent) { bar?.beginMenu(); defer { bar?.endMenu() }; if let menu = menu(for: event) { NSMenu.popUpContextMenu(menu, with: event, for: self) } }
 }

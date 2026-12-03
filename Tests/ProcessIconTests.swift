@@ -40,7 +40,7 @@ import AppKit
     let icons = PanelIcons()
     let data = await icons.icon(source)
     let bitmap = data.flatMap(NSBitmapImageRep.init(data:))
-    check(bitmap?.pixelsWide == 96 && bitmap?.pixelsHigh == 96,
+    check(bitmap?.pixelsWide == 256 && bitmap?.pixelsHigh == 256,
           "bundleless process supplies a bounded system icon without using the WMac icon")
     check(PanelIcons.fallback !== NSImage(named: NSImage.applicationIconName),
           "missing icons use a neutral symbol instead of the host application's icon")

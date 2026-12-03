@@ -16,6 +16,9 @@ struct WMacSettings: Codable, Equatable, Sendable {
     enum Theme: String, Codable, CaseIterable, Sendable { case system, light, dark }
     var allDisplays = true
     var height: Double = 52
+    /// Zero disables magnification; positive values are absolute points.
+    var magnification: Double = 0
+    var maximumIconSize: Double { magnification == 0 ? 0 : max(DockMagnificationLayout.baseSize(panelHeight: height) + 1, magnification) }
     /// Background opacity only; controls remain fully opaque.
     var opacity: Double = 0.85
     var theme: Theme = .system
@@ -46,13 +49,14 @@ struct WMacSettings: Codable, Equatable, Sendable {
 
     init() {}
     enum CodingKeys: String, CodingKey {
-        case allDisplays, height, opacity, theme, middleClick, dockGuidanceSeen, hideSystemDock, hoverPreviews, showWindowThumbnails, appPreviewPreferences, windowArrangementShortcuts, reserveTaskbarSpace
+        case allDisplays, height, magnification, opacity, theme, middleClick, dockGuidanceSeen, hideSystemDock, hoverPreviews, showWindowThumbnails, appPreviewPreferences, windowArrangementShortcuts, reserveTaskbarSpace
     }
     init(from decoder: Decoder) throws {
         self.init()
         let c = try decoder.container(keyedBy: CodingKeys.self)
         allDisplays = try c.decodeIfPresent(Bool.self, forKey: .allDisplays) ?? allDisplays
         height = try c.decodeIfPresent(Double.self, forKey: .height) ?? height
+        magnification = try c.decodeIfPresent(Double.self, forKey: .magnification) ?? 0
         opacity = try c.decodeIfPresent(Double.self, forKey: .opacity) ?? opacity
         theme = try c.decodeIfPresent(Theme.self, forKey: .theme) ?? theme
         middleClick = try c.decodeIfPresent(Bool.self, forKey: .middleClick) ?? middleClick
@@ -65,7 +69,8 @@ struct WMacSettings: Codable, Equatable, Sendable {
         reserveTaskbarSpace = try c.decodeIfPresent(Bool.self, forKey: .reserveTaskbarSpace) ?? false
     }
     func validated() throws -> Self {
-        guard height.isFinite, (40...64).contains(height), opacity.isFinite, (0.35...1).contains(opacity),
+        guard magnification.isFinite, (magnification == 0 || (29...128).contains(magnification)),
+              height.isFinite, (40...64).contains(height), opacity.isFinite, (0.35...1).contains(opacity),
               appPreviewPreferences.allSatisfy({ $0.application.url.isFileURL && !$0.application.bundleID.isEmpty }),
               Set(appPreviewPreferences.map(\.application)).count == appPreviewPreferences.count else { throw SettingsError.invalid }
         return self
