@@ -20,10 +20,10 @@ struct DockMagnificationLayout {
         guard let pointer, pointer.isFinite, baseSize > 0, pitch > 0,
               maximumSize > baseSize, strength > 0, !origins.isEmpty else { return original }
         let radius = pitch * 3
-        let amplitude = (maximumSize - baseSize) / (2 * sin(.pi * baseSize / (4 * radius)))
+        let amplitude = (maximumSize - baseSize) / (2 * sin(CGFloat.pi * baseSize / (4 * radius)))
             * min(1, strength)
         func displacement(_ x: CGFloat) -> CGFloat {
-            amplitude * sin(.pi / 2 * min(1, max(-1, (x - pointer) / radius)))
+            amplitude * sin(CGFloat.pi / 2 * min(1, max(-1, (x - pointer) / radius)))
         }
         var scale: CGFloat = 1
         if let corridor, let first = origins.first, let last = origins.last {
