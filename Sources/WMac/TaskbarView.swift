@@ -25,6 +25,9 @@ import AppKit
     let previous = NSButton(title: "‹", target: nil, action: nil)
     let next = NSButton(title: "›", target: nil, action: nil)
     private let backdrop = NSVisualEffectView()
+    let launcherTile = NSView()
+    let utilitiesTile = NSView()
+    private let utilityDivider = NSView()
     private var buttons: [TaskbarButtonID: ProcessButton] = [:]
     private let insertionMarker = NSView()
     private var applicationItemPitch: CGFloat = 44
@@ -154,13 +157,19 @@ import AppKit
         addSubview(backdrop)
         wantsLayer = true; layer?.cornerRadius = 12; layer?.masksToBounds = false
         scroll.drawsBackground = false; scroll.documentView = content; scroll.hasHorizontalScroller = false; scroll.horizontalScrollElasticity = .allowed
-        addSubview(scroll); addSubview(clock)
+        addSubview(scroll)
+        for tile in [launcherTile, utilitiesTile, utilityDivider] {
+            tile.wantsLayer = true; addSubview(tile)
+        }
+        addSubview(clock)
         insertionMarker.wantsLayer = true
         insertionMarker.layer?.backgroundColor = NSColor.controlAccentColor.cgColor
         insertionMarker.isHidden = true
         addSubview(insertionMarker)
         for button in [applications, controls, previous, next] { button.bezelStyle = .texturedRounded; button.target = self; addSubview(button) }
-        applications.image = NSImage(systemSymbolName: "square.grid.2x2", accessibilityDescription: tr("Applications", "Приложения"))
+        for button in [applications, controls] { button.isBordered = false }
+        applications.imagePosition = .imageOnly
+        applications.imageScaling = .scaleProportionallyDown
         applications.action = #selector(showApplications); applications.toolTip = tr("Applications", "Приложения")
         applications.setAccessibilityLabel(tr("Applications", "Приложения"))
         controls.action = #selector(showControls); controls.setAccessibilityLabel(tr("WMac controls", "Управление WMac"))
@@ -170,10 +179,35 @@ import AppKit
         scrollObserver = NotificationCenter.default.addObserver(forName: NSView.boundsDidChangeNotification, object: scroll.contentView, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.updateGeometry() }
         }
-        clock.alignment = .center; clock.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular); clock.maximumNumberOfLines = 2
+        clock.alignment = .center; clock.maximumNumberOfLines = 2
+        updateServiceAppearance()
     }
     required init?(coder: NSCoder) { fatalError() }
     override func layout() { super.layout(); place(); updateGeometry() }
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        updateServiceAppearance()
+    }
+    private func updateServiceAppearance() {
+        // Resolve against the panel, not the HUD material (which can use a different appearance).
+        let dark = effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+        let fill = NSColor(calibratedWhite: dark ? 0.20 : 0.95, alpha: 1)
+        let foreground = NSColor(calibratedWhite: dark ? 0.96 : 0.13, alpha: 1)
+        let border = NSColor(calibratedWhite: dark ? 0.38 : 0.77, alpha: 1)
+        for tile in [launcherTile, utilitiesTile] {
+            tile.layer?.backgroundColor = fill.cgColor
+            tile.layer?.borderColor = border.cgColor
+            tile.layer?.borderWidth = 1
+        }
+        utilityDivider.layer?.backgroundColor = border.cgColor
+        applications.contentTintColor = foreground
+        controls.contentTintColor = foreground
+        controls.attributedTitle = NSAttributedString(string: "W", attributes: [
+            .font: controls.font ?? NSFont.systemFont(ofSize: 22, weight: .semibold),
+            .foregroundColor: foreground
+        ])
+        clock.textColor = foreground
+    }
     func render(_ snapshot: TaskbarSnapshot) {
         let ids = Set(snapshot.buttons.map(\.id))
         for (id, button) in buttons where !ids.contains(id) { button.removeFromSuperview(); buttons[id] = nil }
@@ -185,8 +219,11 @@ import AppKit
             if button.superview !== parent { button.removeFromSuperview(); parent.addSubview(button) }
             button.update(value)
         }
-        let format = DateFormatter(); format.dateStyle = .short; format.timeStyle = .short
-        clock.stringValue = format.string(from: Date()).replacingOccurrences(of: ", ", with: "\n")
+        let now = Date()
+        let format = DateFormatter(); format.timeStyle = .short
+        let time = format.string(from: now)
+        format.timeStyle = .none; format.dateStyle = .short
+        clock.stringValue = time + "\n" + format.string(from: now)
         place(); updateGeometry()
     }
     func anchor(for capture: ButtonCapture) -> NSView? { buttons[capture.button] }
@@ -195,8 +232,21 @@ import AppKit
         applicationItemPitch = max(44, max(36, baseSize + 4) + 4)
         let width = CGFloat(orderedIDs.count) * applicationItemPitch
         let regions = PanelRegions(width: bounds.width, contentWidth: width, height: panelHeight)
+        launcherTile.frame = regions.launcher
+        utilitiesTile.frame = regions.utilities
+        for tile in [launcherTile, utilitiesTile] { tile.layer?.cornerRadius = tile.bounds.height / 4 }
+        utilityDivider.frame = NSRect(x: regions.controls.minX - 2, y: regions.controls.minY + 7,
+                                      width: 1, height: regions.controls.height - 14)
         applications.frame = regions.launcher
-        controls.frame = regions.controls; clock.frame = regions.clock
+        let symbol = NSImage(systemSymbolName: "square.grid.2x2", accessibilityDescription: tr("Applications", "Приложения"))
+        applications.image = symbol?.withSymbolConfiguration(.init(pointSize: regions.symbolSize, weight: .semibold))
+        controls.frame = regions.controls
+        controls.font = .systemFont(ofSize: regions.symbolSize, weight: .semibold)
+        clock.font = .monospacedDigitSystemFont(ofSize: regions.clockFontSize, weight: .medium)
+        let clockHeight = min(regions.clock.height, clock.fittingSize.height)
+        clock.frame = NSRect(x: regions.clock.minX, y: regions.clock.midY - clockHeight / 2,
+                             width: regions.clock.width, height: clockHeight)
+        updateServiceAppearance()
         scroll.frame = regions.apps; previous.frame = regions.previous; next.frame = regions.next
         previous.isHidden = !regions.overflow; next.isHidden = !regions.overflow
         // Give overflow rows room for a useful wave while retaining scroll access
@@ -229,14 +279,14 @@ import AppKit
             } else {
                 let left = scroll.frame.minX + x - offset + (buttonWidth - baseSize) / 2
                 // Whole base icons only: no clip view may cut off enlarged images.
-                let corridorLeft = regions.overflow ? scroll.frame.minX + padding / 2 : 88
-                let corridorRight = regions.overflow ? scroll.frame.maxX - padding / 2 : max(124, regions.clock.minX - 44)
+                let corridorLeft = regions.overflow ? scroll.frame.minX + padding / 2 : regions.appCorridor.lowerBound
+                let corridorRight = regions.overflow ? scroll.frame.maxX - padding / 2 : regions.appCorridor.upperBound
                 button.isHidden = left < corridorLeft || left + baseSize > corridorRight
                 if !button.isHidden { visible.append((button, left)) }
             }
         }
         guard enabled else { return }
-        let corridor = CGFloat(88)...max(CGFloat(124), regions.clock.minX - 44)
+        let corridor = regions.appCorridor
         let geometry = DockMagnificationLayout.calculate(origins: visible.map { $0.1 }, baseSize: baseSize,
             maximumSize: CGFloat(runtime.settings.value.maximumIconSize), pitch: applicationItemPitch,
             pointer: suspended ? nil : pointerX, strength: strength, corridor: corridor)

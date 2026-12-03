@@ -14,6 +14,14 @@ on:
       - '.github/workflows/dock-build.yml'
       - '.github/workflows/release.yml'
       - 'publish-next-version.ps1'
+  pull_request:
+    branches: [main]
+    paths:
+      - 'Sources/**'
+      - 'Tests/**'
+      - 'WMac.xcodeproj/**'
+      - 'scripts/**'
+      - '.github/workflows/dock-build.yml'
   workflow_dispatch:
 
 concurrency:

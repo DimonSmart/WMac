@@ -69,21 +69,35 @@ struct PanelRegions {
     let next: CGRect
     let clock: CGRect
     let controls: CGRect
+    let utilities: CGRect
     let overflow: Bool
+    let appCorridor: ClosedRange<CGFloat>
+    let symbolSize: CGFloat
+    let clockFontSize: CGFloat
+
     init(width: CGFloat, contentWidth: CGFloat, height: CGFloat = 52) {
-        let y = (height - 36) / 2
-        controls = CGRect(x: max(0, width - 44), y: y, width: 36, height: 36)
-        clock = CGRect(x: max(0, width - 148), y: y, width: 100, height: 36)
-        launcher = CGRect(x: 8, y: y, width: 36, height: 36)
-        // Reserve launcher, both overflow arrows, clock and controls before centering.
-        let left: CGFloat = 88
-        let right = max(left + 36, clock.minX - 44)
-        let available = max(36, right - left)
+        let base = CGFloat(DockMagnificationLayout.baseSize(panelHeight: Double(height)))
+        let size = max(36, base)
+        let y = (height - size) / 2
+        let arrowSize: CGFloat = 36
+        let arrowY = (height - arrowSize) / 2
+        symbolSize = (base * 0.75).rounded()
+        clockFontSize = max(10, (height * 11 / 52).rounded())
+        let clockWidth = max(100, (clockFontSize * 9.5).rounded(.up))
+        controls = CGRect(x: max(0, width - 8 - size), y: y, width: size, height: size)
+        clock = CGRect(x: max(0, controls.minX - 4 - clockWidth), y: y, width: clockWidth, height: size)
+        utilities = clock.union(controls)
+        launcher = CGRect(x: 8, y: y, width: size, height: size)
+        // Reserve both overflow arrows and a gap before either service tile.
+        let left = launcher.maxX + 44
+        let right = max(left + 36, utilities.minX - 44)
+        appCorridor = left...right
+        let available = right - left
         overflow = contentWidth > available
         let actual = min(available, max(36, contentWidth))
         let x = left + (available - actual) / 2
         apps = CGRect(x: x, y: 2, width: actual, height: height - 4)
-        previous = CGRect(x: x - 40, y: y, width: 36, height: 36)
-        next = CGRect(x: x + actual + 4, y: y, width: 36, height: 36)
+        previous = CGRect(x: x - 40, y: arrowY, width: arrowSize, height: arrowSize)
+        next = CGRect(x: x + actual + 4, y: arrowY, width: arrowSize, height: arrowSize)
     }
 }

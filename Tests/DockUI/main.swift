@@ -40,6 +40,26 @@ import AppKit
             let bar = panel.bar
             let views = snapshot.buttons.compactMap { bar.anchor(for: ButtonCapture($0)) }
             check(views.count == pins.count && views.count >= 5, "real process buttons retain pin identities")
+            // The same live panel must switch its service palette without recreation.
+            panel.appearance = NSAppearance(named: .aqua)
+            bar.layoutSubtreeIfNeeded()
+            let lightFill = bar.launcherTile.layer?.backgroundColor
+            let lightText = bar.clock.textColor
+            check(lightFill != nil && lightFill?.alpha == 1 &&
+                  lightFill == bar.utilitiesTile.layer?.backgroundColor,
+                  "light service tiles use an identical opaque fill")
+            panel.appearance = NSAppearance(named: .darkAqua)
+            bar.layoutSubtreeIfNeeded()
+            let darkFill = bar.launcherTile.layer?.backgroundColor
+            check(darkFill != nil && darkFill?.alpha == 1 && darkFill != lightFill &&
+                  darkFill == bar.utilitiesTile.layer?.backgroundColor && bar.clock.textColor != lightText,
+                  "dark appearance updates both backgrounds and clock foreground")
+            bar.applyOpacity(0.35)
+            check(bar.launcherTile.layer?.backgroundColor == darkFill &&
+                  bar.utilitiesTile.alphaValue == 1 && bar.launcherTile.alphaValue == 1,
+                  "panel opacity cannot fade service tiles")
+            bar.applyOpacity(1)
+            panel.appearance = nil
             let original = views.map(\.frame)
             let serviceFrames = [bar.applications, bar.controls, bar.previous, bar.next].map(\.frame) + [bar.clock.frame]
             let center = original[original.count / 2].midX
