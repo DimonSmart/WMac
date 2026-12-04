@@ -161,8 +161,18 @@ enum TaskbarPlacement: Hashable, Sendable {
         compose()
     }
     func setWindowProjection(_ value: [InstanceID: [WindowReference]]) {
-        guard windowProjection != value else { return }
-        windowProjection = value
+        let ordered = Dictionary(uniqueKeysWithValues: value.map { instance, windows in
+            let previous = windowProjection[instance] ?? []
+            let ranks = Dictionary(uniqueKeysWithValues: previous.enumerated().map { ($0.element.identity, $0.offset) })
+            let sorted = windows.enumerated().sorted {
+                let left = ranks[$0.element.identity] ?? (previous.count + $0.offset)
+                let right = ranks[$1.element.identity] ?? (previous.count + $1.offset)
+                return left < right
+            }.map(\.element)
+            return (instance, sorted)
+        })
+        guard windowProjection != ordered else { return }
+        windowProjection = ordered
         compose()
     }
     /// Used to persist the exact intended layout before publishing a pin addition.
