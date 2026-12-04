@@ -135,6 +135,25 @@ import ServiceManagement
         button(general, tr("Dock settings…", "Настройки Dock…")) { [weak self] in self?.runtime.dockSettings() }
         button(general, tr("Reset settings…", "Сбросить настройки…")) { [weak self] in self?.confirmReset(recovery: false) }
         let appearance = section(tr("Appearance", "Вид"))
+        appearance.addArrangedSubview(text(tr("Taskbar Button Style", "Стиль кнопок панели")))
+        let style = NSPopUpButton()
+        style.identifier = NSUserInterfaceItemIdentifier("buttonStyle")
+        style.addItems(withTitles: [tr("Icons only", "Только иконки"), tr("Instance numbers", "Номера экземпляров"),
+                                   tr("Application names", "Названия приложений"), tr("Window titles", "Заголовки окон")])
+        style.selectItem(at: TaskbarButtonStyle.allCases.firstIndex(of: value.buttonStyle) ?? 0)
+        style.target = self; style.action = #selector(buttonStyleChanged(_:))
+        style.isEnabled = runtime.settings.ready
+        style.setAccessibilityLabel(tr("Taskbar Button Style", "Стиль кнопок панели"))
+        appearance.addArrangedSubview(style)
+        appearance.addArrangedSubview(text(tr("Maximum Button Width: \(Int(value.maximumButtonWidth)) pt", "Максимальная ширина кнопки: \(Int(value.maximumButtonWidth)) пт")))
+        let buttonWidth = NSSlider(value: value.maximumButtonWidth, minValue: 80, maxValue: 320, target: self, action: #selector(buttonWidthChanged(_:)))
+        buttonWidth.identifier = NSUserInterfaceItemIdentifier("maximumButtonWidth")
+        buttonWidth.isContinuous = false
+        buttonWidth.isEnabled = runtime.settings.ready && value.buttonStyle != .iconsOnly
+        buttonWidth.widthAnchor.constraint(equalToConstant: 380).isActive = true
+        buttonWidth.setAccessibilityLabel(tr("Maximum Button Width", "Максимальная ширина кнопки"))
+        appearance.addArrangedSubview(buttonWidth)
+        appearance.addArrangedSubview(text(tr("Magnification is available in Icons only mode; your setting is preserved.", "Увеличение доступно в режиме «Только иконки»; настройка сохраняется.")))
         appearance.addArrangedSubview(text(tr("Panel height: \(Int(value.height)) pt", "Высота панели: \(Int(value.height)) пт")))
         let height = LiveSettingsSlider(value: value.height, minValue: 40, maxValue: 64, target: self, action: #selector(heightChanged(_:)))
         height.identifier = NSUserInterfaceItemIdentifier("height"); height.isContinuous = true; height.numberOfTickMarks = 25; height.allowsTickMarkValuesOnly = true; height.setAccessibilityLabel(tr("Panel height", "Высота панели")); height.widthAnchor.constraint(equalToConstant: 380).isActive = true; appearance.addArrangedSubview(height)
@@ -148,7 +167,7 @@ import ServiceManagement
         magnification.widthAnchor.constraint(equalToConstant: 380).isActive = true
         appearance.addArrangedSubview(magnification)
         let theme = NSPopUpButton(); theme.identifier = NSUserInterfaceItemIdentifier("theme"); theme.addItems(withTitles: [tr("System", "Системная"), tr("Light", "Светлая"), tr("Dark", "Тёмная")]); theme.selectItem(at: WMacSettings.Theme.allCases.firstIndex(of: value.theme) ?? 0); theme.target = self; theme.action = #selector(themeChanged(_:)); theme.setAccessibilityLabel(tr("Appearance", "Оформление")); appearance.addArrangedSubview(theme)
-        appearance.addArrangedSubview(text(tr("Background opacity: \(Int(value.opacity * 100))% (35–100%). Labels appear in tooltips.", "Непрозрачность фона: \(Int(value.opacity * 100))% (35–100%). Подписи — в подсказках.")))
+        appearance.addArrangedSubview(text(tr("Background opacity: \(Int(value.opacity * 100))% (35–100%). Full labels are available in tooltips.", "Непрозрачность фона: \(Int(value.opacity * 100))% (35–100%). Полные подписи доступны в подсказках.")))
         let opacity = NSSlider(value: value.opacity, minValue: 0.35, maxValue: 1, target: self, action: #selector(opacityChanged(_:))); opacity.identifier = NSUserInterfaceItemIdentifier("opacity"); opacity.isContinuous = false; opacity.widthAnchor.constraint(equalToConstant: 380).isActive = true; opacity.setAccessibilityLabel(tr("Background opacity", "Непрозрачность фона")); appearance.addArrangedSubview(opacity)
         for slider in [height, magnification] {
             slider.trackingChanged = { [weak self] tracking in
@@ -157,6 +176,7 @@ import ServiceManagement
             }
         }
         for control in [height as NSControl, magnification, theme, opacity] { control.isEnabled = runtime.settings.ready }
+        magnification.isEnabled = runtime.settings.ready && value.buttonStyle == .iconsOnly
         let behavior = section(tr("Behavior", "Поведение"))
         behavior.addArrangedSubview(text(tr("Shift-click always requests a new independent instance.", "Shift + клик всегда запрашивает новый независимый экземпляр.")))
         toggle(behavior, tr("Middle-click requests a new instance", "Средний клик запрашивает новый экземпляр"), value.middleClick) { [weak self] on in self?.runtime.settings.edit { $0.middleClick = on } }
@@ -226,6 +246,15 @@ import ServiceManagement
             }
             if let root = tabs.selectedTabViewItem?.view, let next = matching(root) { window?.makeFirstResponder(next) }
         }
+    }
+    @objc private func buttonStyleChanged(_ sender: NSPopUpButton) {
+        guard TaskbarButtonStyle.allCases.indices.contains(sender.indexOfSelectedItem) else { return }
+        let style = TaskbarButtonStyle.allCases[sender.indexOfSelectedItem]
+        runtime.settings.edit { $0.buttonStyle = style }
+    }
+    @objc private func buttonWidthChanged(_ sender: NSSlider) {
+        let width = sender.doubleValue.rounded()
+        runtime.settings.edit { $0.maximumButtonWidth = width }
     }
     @objc private func hoverChanged(_ sender: NSPopUpButton) {
         guard HoverPreviewMode.selectableCases.indices.contains(sender.indexOfSelectedItem) else { return }

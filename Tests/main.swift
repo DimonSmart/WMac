@@ -59,6 +59,29 @@ check(state.relink(secondPin.pin.id, to: resolved(c)) && state.pins.first?.pin.i
 state.remove(pinned.pin.id)
 check(state.snapshot.buttons.contains { $0.id == .instance(reusedOne.id) }, "unpin returns live instance to temporary order")
 
+let presentation = TaskbarCoordinator()
+presentation.apply([one, two, three], active: two.id)
+let stableButton = presentation.snapshot.buttons.first { $0.instance?.id == two.id }!
+check(stableButton.ordinal == 2, "initial ordinal is deterministic")
+presentation.apply([two, three], active: two.id)
+check(presentation.snapshot.buttons.first { $0.instance?.id == two.id }?.ordinal == 2 &&
+      presentation.snapshot.buttons.first { $0.instance?.id == three.id }?.ordinal == 3, "termination does not renumber survivors")
+check(presentation.renameInstance(two.id, to: " Work "), "rename accepts a live lifetime")
+let renamed = presentation.snapshot.buttons.first { $0.instance?.id == two.id }!
+check(renamed.id == stableButton.id && renamed.displayTitle(style: .windowTitles, windowTitle: "Document") == "Work",
+      "custom name wins over window title without changing button identity")
+check(renamed.displayTitle(style: .iconsOnly, windowTitle: nil) == nil, "icons-only stays icon-only")
+check(presentation.renameInstance(two.id, to: nil), "reset accepts a live lifetime")
+let reset = presentation.snapshot.buttons.first { $0.instance?.id == two.id }!
+check(reset.displayTitle(style: .windowTitles, windowTitle: "Document") == "Document" &&
+      reset.displayTitle(style: .windowTitles, windowTitle: "") == "A" &&
+      reset.displayTitle(style: .instanceNumbers, windowTitle: nil) == "#2", "automatic labels and fallback")
+_ = presentation.renameInstance(two.id, to: "Old")
+let recycled = fixture(12, 100)
+presentation.apply([three, recycled], active: nil)
+check(presentation.instanceName(two.id) == nil && presentation.instanceName(recycled.id) == nil &&
+      !presentation.renameInstance(two.id, to: "Stale"), "rename cannot leak across PID reuse")
+
 let directory = FileManager.default.temporaryDirectory.appendingPathComponent("wmac-model-\(UUID())")
 try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
 defer { try? FileManager.default.removeItem(at: directory) }

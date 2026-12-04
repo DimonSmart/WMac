@@ -43,7 +43,20 @@ struct TaskbarButton: Identifiable, Sendable {
     let ordinal: Int?
     let isActive: Bool
     let availability: PinAvailability
-    var tooltip: String { ordinal.map { "\(name) — instance \($0)" } ?? name }
+    var customName: String? = nil
+    var tooltip: String { ordinal.map { "\(customName ?? name) — instance \($0)" } ?? (customName ?? name) }
+    func displayTitle(style: TaskbarButtonStyle, windowTitle: String?) -> String? {
+        guard style != .iconsOnly else { return nil }
+        if let customName { return customName }
+        switch style {
+        case .iconsOnly: return nil
+        case .instanceNumbers: return ordinal.map { "#\($0)" }
+        case .applicationNames: return name
+        case .windowTitles:
+            if let windowTitle, !windowTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return windowTitle }
+            return name
+        }
+    }
 }
 struct TaskbarSnapshot: Sendable {
     let buttons: [TaskbarButton]
@@ -76,6 +89,8 @@ enum TaskbarPlacement: Hashable, Sendable {
     private var instances: [Instance] = []
     private var active: InstanceID?
     private var order: [InstanceID] = []
+    private var instanceOrdinals: [InstanceID: Int] = [:]
+    private var instanceNames: [InstanceID: String] = [:]
     private var assignments: [UUID: InstanceID] = [:]
     private var placements: [TaskbarPlacement] = []
     private var processPlacements: [InstanceID: TaskbarPlacement] = [:]
@@ -109,6 +124,21 @@ enum TaskbarPlacement: Hashable, Sendable {
     func apply(_ values: [Instance], active: InstanceID?) {
         var seen = Set<InstanceID>()
         instances = values.filter { seen.insert($0.id).inserted }
+        instanceOrdinals = instanceOrdinals.filter { seen.contains($0.key) }
+        instanceNames = instanceNames.filter { seen.contains($0.key) }
+        var highest: [AppDefinition: Int] = [:]
+        for instance in instances {
+            if let app = instance.definition, let number = instanceOrdinals[instance.id] {
+                highest[app] = max(highest[app] ?? 0, number)
+            }
+        }
+        for instance in instances.sorted(by: Self.earlier) where instanceOrdinals[instance.id] == nil {
+            if let app = instance.definition {
+                let number = (highest[app] ?? 0) + 1
+                instanceOrdinals[instance.id] = number
+                highest[app] = number
+            } else { instanceOrdinals[instance.id] = 1 }
+        }
         self.active = active.flatMap { id in instances.contains(where: { $0.id == id }) ? id : nil }
         let live = Set(instances.map(\.id))
         order.removeAll { !live.contains($0) }
@@ -235,6 +265,14 @@ enum TaskbarPlacement: Hashable, Sendable {
                                   availability: old.availability, recoveryNote: old.recoveryNote)
         compose()
     }
+    @discardableResult func renameInstance(_ id: InstanceID, to name: String?) -> Bool {
+        guard instances.contains(where: { $0.id == id }) else { return false }
+        let trimmed = name?.trimmingCharacters(in: .whitespacesAndNewlines)
+        instanceNames[id] = trimmed.flatMap { $0.isEmpty ? nil : $0 }
+        compose()
+        return true
+    }
+    func instanceName(_ id: InstanceID) -> String? { instanceNames[id] }
     func instance(for button: TaskbarButtonID) -> InstanceID? { snapshot.buttons.first { $0.id == button }?.instance?.id }
     private static func earlier(_ a: Instance, _ b: Instance) -> Bool {
         a.id.startDate == b.id.startDate ? a.id.pid < b.id.pid : a.id.startDate < b.id.startDate
@@ -256,13 +294,7 @@ enum TaskbarPlacement: Hashable, Sendable {
         var used = Set<InstanceID>()
         var buttons: [TaskbarButton] = []
         var buttonSlots: [TaskbarButtonID: TaskbarPlacement] = [:]
-        func ordinal(_ instance: Instance) -> Int {
-            let matches = instances.filter { other in
-                if let definition = instance.definition { return other.definition == definition }
-                return other.id == instance.id
-            }.sorted(by: Self.earlier)
-            return (matches.firstIndex(where: { $0.id == instance.id }) ?? 0) + 1
-        }
+        func ordinal(_ instance: Instance) -> Int { instanceOrdinals[instance.id] ?? 1 }
         for resolved in pins {
             let pin = resolved.pin
             let matches = instances.filter { $0.definition == pin.application }.sorted(by: Self.earlier)
@@ -274,7 +306,7 @@ enum TaskbarPlacement: Hashable, Sendable {
             let button = TaskbarButton(id: .pin(pin.id), pinID: pin.id, application: pin.application,
                                        instance: instance, name: instance?.name ?? pin.name,
                                        ordinal: instance.map(ordinal), isActive: instance?.id == active && instance != nil,
-                                       availability: resolved.availability)
+                                       availability: resolved.availability, customName: instance.flatMap { instanceNames[$0.id] })
             buttons.append(button)
             let slot = TaskbarPlacement.saved(.pin(pin.id))
             buttonSlots[button.id] = slot
@@ -319,7 +351,7 @@ enum TaskbarPlacement: Hashable, Sendable {
             taken.insert(slot)
             let button = TaskbarButton(id: .instance(id), pinID: nil, application: instance.definition,
                                        instance: instance, name: instance.name, ordinal: ordinal(instance),
-                                       isActive: id == active, availability: .available)
+                                       isActive: id == active, availability: .available, customName: instanceNames[id])
             buttons.append(button); buttonSlots[button.id] = slot
         }
         let ranks = Dictionary(uniqueKeysWithValues: placements.enumerated().map { ($0.element, $0.offset) })

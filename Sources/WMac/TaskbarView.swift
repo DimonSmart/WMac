@@ -44,7 +44,11 @@ import AppKit
     private var menuDepth = 0
     private var panelHeight: CGFloat { CGFloat(runtime.settings.value.height) }
     private var baseSize: CGFloat { CGFloat(DockMagnificationLayout.baseSize(panelHeight: Double(panelHeight))) }
-    private var enabled: Bool { runtime.settings.value.magnification > 0 }
+    private var enabled: Bool { runtime.settings.value.magnificationEnabled }
+    private var textButtons: Bool { runtime.settings.value.buttonStyle != .iconsOnly }
+    private var itemWidth: CGFloat {
+        textButtons ? CGFloat(runtime.settings.value.maximumButtonWidth) : max(36, baseSize + 4)
+    }
     private var barRect: NSRect { NSRect(x: 0, y: 0, width: bounds.width, height: panelHeight) }
 
     override func updateTrackingAreas() {
@@ -229,7 +233,7 @@ import AppKit
     func anchor(for capture: ButtonCapture) -> NSView? { buttons[capture.button] }
     private func place() {
         backdrop.frame = barRect
-        applicationItemPitch = max(44, max(36, baseSize + 4) + 4)
+        applicationItemPitch = max(44, itemWidth + 4)
         let width = CGFloat(orderedIDs.count) * applicationItemPitch
         let regions = PanelRegions(width: bounds.width, contentWidth: width, height: panelHeight)
         launcherTile.frame = regions.launcher
@@ -267,7 +271,7 @@ import AppKit
         let regions = PanelRegions(width: bounds.width, contentWidth: rawWidth, height: panelHeight)
         let padding: CGFloat = enabled && regions.overflow ? min(96, scroll.frame.width / 4) : 0
         let offset = scroll.contentView.bounds.minX
-        let buttonWidth = max(36, baseSize + 4)
+        let buttonWidth = itemWidth
         var visible: [(ProcessButton, CGFloat)] = []
         for (index, id) in orderedIDs.enumerated() {
             guard let button = buttons[id] else { continue }
@@ -373,6 +377,7 @@ private let buttonDragType = NSPasteboard.PasteboardType("app.wmac.button")
     private var capture: ButtonCapture?
     private var iconSource: NSImage?
     private var displayedIconSize: CGFloat = 0
+    private var displayTitle: String?
     private(set) var draggedButton: ButtonCapture?
     init(runtime: TaskbarDelegate) {
         self.runtime = runtime; super.init(frame: .zero)
@@ -397,25 +402,38 @@ private let buttonDragType = NSPasteboard.PasteboardType("app.wmac.button")
         let source = runtime.image(value)
         if source !== iconSource { image = source; iconSource = source }
         let pending = runtime.pendingCount(value.application)
-        let label = (value.availability == .missing ? tr("Application not found: ", "Приложение не найдено: ") : "") + value.name + (value.ordinal.map { tr(" — instance \($0)", " — экземпляр \($0)") } ?? "") + (value.instance.map { " — PID \($0.id.pid)" } ?? "")
+        displayTitle = value.displayTitle(style: runtime.settings.value.buttonStyle, windowTitle: runtime.windowTitle(value.instance?.id))
+        let label = (value.availability == .missing ? tr("Application not found: ", "Приложение не найдено: ") : "") + (value.customName.map { $0 + " — " } ?? "") + value.name + (value.ordinal.map { tr(" — instance \($0)", " — экземпляр \($0)") } ?? "") + (value.instance.map { " — PID \($0.id.pid)" } ?? "")
         let hint = label + (runtime.windowTitle(value.instance?.id).map { " — " + $0 } ?? "") + (pending > 0 ? tr(" — pending: \(pending)", " — ожидание: \(pending)") : "")
         toolTip = runtime.previews.isShowing(ButtonCapture(value)) ? nil : hint
-        setAccessibilityLabel(label); setAccessibilityHelp(hint)
+        setAccessibilityLabel(displayTitle.map { $0 + " — " + label } ?? label); setAccessibilityHelp(hint)
         setAccessibilityValue(value.isActive ? tr("Active", "Активен") : (pending > 0 ? tr("Pending", "Ожидание") : ""))
         layer?.backgroundColor = (value.isActive ? NSColor.controlAccentColor.withAlphaComponent(0.30) : NSColor.clear).cgColor
         title = value.instance != nil ? "•" : ""; needsDisplay = true
     }
     override func draw(_ dirtyRect: NSRect) {
-        iconSource?.draw(in: NSRect(x: (bounds.width - displayedIconSize) / 2,
+        let textMode = runtime.settings.value.buttonStyle != .iconsOnly
+        let iconX = textMode ? 4 : (bounds.width - displayedIconSize) / 2
+        iconSource?.draw(in: NSRect(x: iconX,
                                   y: isFlipped ? bounds.height - iconBottom - displayedIconSize : iconBottom,
                                   width: displayedIconSize, height: displayedIconSize),
                          from: .zero, operation: .sourceOver, fraction: isEnabled ? 1 : 0.5,
                          respectFlipped: true, hints: [.interpolation: NSImageInterpolation.high])
+        if textMode, let displayTitle {
+            let paragraph = NSMutableParagraphStyle()
+            paragraph.lineBreakMode = .byTruncatingTail
+            let font = NSFont.systemFont(ofSize: 12, weight: .medium)
+            let lineHeight = ceil(font.ascender - font.descender + font.leading)
+            let left = iconX + displayedIconSize + 6
+            (displayTitle as NSString).draw(in: NSRect(x: left, y: (bounds.height - lineHeight) / 2,
+                width: max(0, bounds.width - left - 6), height: lineHeight),
+                withAttributes: [.font: font, .foregroundColor: NSColor.labelColor, .paragraphStyle: paragraph])
+        }
         if let capture {
             let pending = runtime.pendingCount(capture.application)
             if capture.instance != nil || pending > 0 {
                 (pending > 0 ? NSColor.systemOrange : NSColor.controlAccentColor).setFill()
-                NSBezierPath(roundedRect: NSRect(x: bounds.midX - 5, y: isFlipped ? bounds.maxY - 4 : 1, width: 10, height: 3), xRadius: 1.5, yRadius: 1.5).fill()
+                NSBezierPath(roundedRect: NSRect(x: iconX + displayedIconSize / 2 - 5, y: isFlipped ? bounds.maxY - 4 : 1, width: 10, height: 3), xRadius: 1.5, yRadius: 1.5).fill()
             }
         }
     }

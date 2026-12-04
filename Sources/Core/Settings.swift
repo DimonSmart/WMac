@@ -12,8 +12,15 @@ struct AppPreviewPreference: Codable, Equatable, Sendable {
     var application: AppDefinition
     var mode: AppHoverPreviewMode
 }
+enum TaskbarButtonStyle: String, Codable, CaseIterable, Sendable {
+    case iconsOnly, instanceNumbers, applicationNames, windowTitles
+}
+
 struct WMacSettings: Codable, Equatable, Sendable {
     enum Theme: String, Codable, CaseIterable, Sendable { case system, light, dark }
+    var buttonStyle: TaskbarButtonStyle = .iconsOnly
+    var maximumButtonWidth: Double = 180
+    var magnificationEnabled: Bool { magnification > 0 && buttonStyle == .iconsOnly }
     var allDisplays = true
     var height: Double = 52
     /// Zero disables magnification; positive values are absolute points.
@@ -49,11 +56,13 @@ struct WMacSettings: Codable, Equatable, Sendable {
 
     init() {}
     enum CodingKeys: String, CodingKey {
-        case allDisplays, height, magnification, opacity, theme, middleClick, dockGuidanceSeen, hideSystemDock, hoverPreviews, showWindowThumbnails, appPreviewPreferences, windowArrangementShortcuts, reserveTaskbarSpace
+        case buttonStyle, maximumButtonWidth, allDisplays, height, magnification, opacity, theme, middleClick, dockGuidanceSeen, hideSystemDock, hoverPreviews, showWindowThumbnails, appPreviewPreferences, windowArrangementShortcuts, reserveTaskbarSpace
     }
     init(from decoder: Decoder) throws {
         self.init()
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        buttonStyle = try c.decodeIfPresent(TaskbarButtonStyle.self, forKey: .buttonStyle) ?? .iconsOnly
+        maximumButtonWidth = try c.decodeIfPresent(Double.self, forKey: .maximumButtonWidth) ?? 180
         allDisplays = try c.decodeIfPresent(Bool.self, forKey: .allDisplays) ?? allDisplays
         height = try c.decodeIfPresent(Double.self, forKey: .height) ?? height
         magnification = try c.decodeIfPresent(Double.self, forKey: .magnification) ?? 0
@@ -69,7 +78,8 @@ struct WMacSettings: Codable, Equatable, Sendable {
         reserveTaskbarSpace = try c.decodeIfPresent(Bool.self, forKey: .reserveTaskbarSpace) ?? false
     }
     func validated() throws -> Self {
-        guard magnification.isFinite, (magnification == 0 || (29...128).contains(magnification)),
+        guard maximumButtonWidth.isFinite, (80...320).contains(maximumButtonWidth),
+              magnification.isFinite, (magnification == 0 || (29...128).contains(magnification)),
               height.isFinite, (40...64).contains(height), opacity.isFinite, (0.35...1).contains(opacity),
               appPreviewPreferences.allSatisfy({ $0.application.url.isFileURL && !$0.application.bundleID.isEmpty }),
               Set(appPreviewPreferences.map(\.application)).count == appPreviewPreferences.count else { throw SettingsError.invalid }

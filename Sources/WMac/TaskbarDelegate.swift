@@ -64,6 +64,7 @@ func tr(_ en: String, _ ru: String) -> String {
     private var loading = Set<PanelIconSource>()
     private var windowTitles: [InstanceID: String] = [:]
     private var titleRequest: (InstanceID, Date)?
+    private var initialTitleRequests = Set<InstanceID>()
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         if let index = CommandLine.arguments.firstIndex(of: "--updated-from-pid"),
@@ -133,6 +134,7 @@ func tr(_ en: String, _ ru: String) -> String {
         settings.changed = { [weak self] in
             guard let self else { return }
             displays.reconcile()
+            render()
             previews.settingsChanged()
             if settings.ready { windowArrangementShortcuts.setEnabled(settings.value.windowArrangementShortcuts) }
             synchronizeDockVisibility()
@@ -167,6 +169,7 @@ func tr(_ en: String, _ ru: String) -> String {
         let snapshot = coordinator.snapshot
         let live = Set(snapshot.buttons.compactMap { $0.instance?.id })
         windowTitles = windowTitles.filter { live.contains($0.key) }
+        initialTitleRequests = initialTitleRequests.intersection(live)
         if accessibility.trusted, let active = snapshot.activeInstance,
            titleRequest?.0 != active || Date().timeIntervalSince(titleRequest?.1 ?? .distantPast) > 10 {
             titleRequest = (active, Date())
@@ -177,6 +180,23 @@ func tr(_ en: String, _ ru: String) -> String {
                 }
             }
         }
+        if accessibility.trusted, settings.value.buttonStyle == .windowTitles {
+            let missing = live.filter { windowTitles[$0] == nil && !initialTitleRequests.contains($0) && $0 != snapshot.activeInstance }
+            initialTitleRequests.formUnion(missing)
+            if !missing.isEmpty {
+                Task {
+                    for id in missing {
+                        guard monitor.running(id) != nil else { continue }
+                        if case .windows(let windows, _) = await accessibility.windows(for: id),
+                           let title = (windows.first(where: \.isFocused) ?? windows.first)?.title,
+                           monitor.running(id) != nil {
+                            if windowTitles[id] == nil { windowTitles[id] = title }
+                        }
+                    }
+                    displays.render(coordinator.snapshot)
+                }
+            }
+        } else { initialTitleRequests.removeAll() }
         let iconSources = Set(snapshot.buttons.compactMap(PanelIconSource.init))
         images = images.filter { iconSources.contains($0.key) }
         for source in iconSources where images[source] == nil && !loading.contains(source) {
@@ -558,6 +578,9 @@ func tr(_ en: String, _ ru: String) -> String {
         action("New instance", "Новый экземпляр", "new")
         if capture.instance != nil {
             action("Windows…", "Окна…", "preview")
+            action("Rename instance…", "Переименовать экземпляр…", "renameInstance")
+            action("Reset instance name", "Сбросить имя экземпляра", "resetInstanceName",
+                   enabled: capture.instance.flatMap { coordinator.instanceName($0) } != nil)
             separator()
             action("Hide", "Скрыть", "hide")
             action("Terminate this instance", "Завершить этот экземпляр", "terminate")
@@ -609,6 +632,22 @@ func tr(_ en: String, _ ru: String) -> String {
                 pinMutations.submit(.placement(capture, saved))
             }
         case "forgetPlacement": pinMutations.submit(.placement(capture, nil))
+        case "renameInstance":
+            guard let id = capture.instance else { break }
+            let alert = NSAlert()
+            alert.messageText = tr("Rename instance", "Переименовать экземпляр")
+            let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 280, height: 24))
+            field.stringValue = coordinator.instanceName(id) ?? ""
+            alert.accessoryView = field
+            alert.addButton(withTitle: tr("Save", "Сохранить"))
+            alert.addButton(withTitle: tr("Cancel", "Отмена"))
+            alert.window.initialFirstResponder = field
+            NSApp.activate()
+            if alert.runModal() == .alertFirstButtonReturn, valid(capture) {
+                coordinator.renameInstance(id, to: field.stringValue)
+            }
+        case "resetInstanceName":
+            if let id = capture.instance { coordinator.renameInstance(id, to: nil) }
         case "switch": click(capture, new: false)
         case "new": click(capture, new: true)
         case "preview": previews.openExplicit(capture)

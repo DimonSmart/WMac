@@ -21,6 +21,8 @@ import Foundation
     let b = AppDefinition(url: URL(fileURLWithPath: "/Applications/B.app"), bundleID: "a")
     value.dockGuidanceSeen = true; value.hideSystemDock = true; value.reserveTaskbarSpace = true
     value.hoverPreviews = .always; value.showWindowThumbnails = false; value.setHoverOverride(.disabled, for: b)
+    value.buttonStyle = .windowTitles; value.maximumButtonWidth = 240
+    check(!value.magnificationEnabled, "text mode suspends magnification without losing preference")
     try await store.save(value)
     check(try await SettingsStore(url: url).load() == value, "settings survive restart")
     let bytes = try Data(contentsOf: url)
@@ -62,6 +64,7 @@ import Foundation
             : "{\"version\":\(version),\"settings\":{\"height\":52}}"
         try Data(old.utf8).write(to: url)
         let migrated = try await store.load()
+        check(migrated.buttonStyle == .iconsOnly && migrated.maximumButtonWidth == 180, "legacy button style defaults")
         check(migrated.magnification == 0, "settings v\(version) without magnification migrate with effect Off")
     }
     for invalid in [-1.0, 28, 129, Double.infinity, Double.nan] {
@@ -69,6 +72,9 @@ import Foundation
         do { _ = try bad.validated(); check(false, "invalid magnification rejected") }
         catch { check(true, "invalid magnification rejected") }
     }
+    var invalidWidth = WMacSettings(); invalidWidth.maximumButtonWidth = 321
+    do { _ = try invalidWidth.validated(); check(false, "invalid button width rejected") }
+    catch { check(true, "invalid button width rejected") }
     var growing = WMacSettings(); growing.magnification = 29; growing.height = 64
     check(growing.maximumIconSize == 45, "height adjustment keeps enabled maximum above base icon size")
     let state = TaskbarCoordinator()
