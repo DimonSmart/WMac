@@ -274,7 +274,7 @@ import AppKit
         let iconOffset = cardSpace + (baseTargetHeight - baseSize) / 2
         let iconBottom = buttonY + iconOffset
         // Magnify the whole cell so wide cards never collide with adjacent icons.
-        let cellSize = itemWidth - 4
+        let cellSize = cardSpace > 0 ? itemWidth - 4 : baseSize
         let rawWidth = CGFloat(orderedIDs.count) * applicationItemPitch
         let regions = PanelRegions(width: bounds.width, contentWidth: rawWidth, height: panelHeight, baseHeight: baseHeight)
         let padding: CGFloat = enabled && regions.overflow ? min(96, scroll.frame.width / 4) : 0
@@ -578,7 +578,7 @@ private let buttonDragType = NSPasteboard.PasteboardType("app.wmac.button")
         line("RAM", memoryText, top: ramTop, primary: true)
         bar(memory, top: ramTop + 13, color: .systemPurple)
         if style == .structured {
-            line("RSS", memoryText, top: 73)
+            line(tr("Processes", "Процессы"), String(summary.instanceCount), top: 73)
             line(tr("RAM share", "Доля ОЗУ"), summary.rssBytes.flatMap { physical > 0 ? String(format: "%.1f%%", Double($0) / Double(physical) * 100) : nil } ?? "—", top: 85)
         }
     }

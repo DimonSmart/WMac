@@ -175,13 +175,26 @@ import ServiceManagement
             choice.tag = index; choice.identifier = NSUserInterfaceItemIdentifier("resourceCardStyle-\(cardStyle.rawValue)")
             choice.state = value.resourceCardStyle == cardStyle ? .on : .off
             choice.isEnabled = runtime.settings.ready
-            let preview = ResourceCardStylePreview(style: cardStyle)
+            let preview: NSView
+            let name = cardStyle == .compact ? "ResourceCardCompact" : "ResourceCardStructured"
+            if let url = Bundle.main.url(forResource: name, withExtension: "jpg"),
+               let image = NSImage(contentsOf: url) {
+                let imageButton = NSButton(image: image, target: self, action: #selector(resourceCardStyleChanged(_:)))
+                imageButton.tag = index; imageButton.isBordered = false
+                imageButton.imageScaling = .scaleProportionallyUpOrDown
+                imageButton.isEnabled = runtime.settings.ready
+                imageButton.setAccessibilityLabel(title)
+                preview = imageButton
+            } else {
+                preview = ResourceCardStylePreview(style: cardStyle)
+            }
             preview.widthAnchor.constraint(equalToConstant: 136).isActive = true
             preview.heightAnchor.constraint(equalToConstant: 158).isActive = true
             column.addArrangedSubview(preview); column.addArrangedSubview(choice)
             styles.addArrangedSubview(column)
         }
         appearance.addArrangedSubview(styles)
+        appearance.addArrangedSubview(text(tr("Concept previews; available metrics are shown in the live cards.", "Эскизы оформления; в карточках показываются доступные метрики.")))
         appearance.addArrangedSubview(text(tr("Cards appear in Always visible mode. CPU is a share of all logical cores; RAM is RSS with a logarithmic bar. Exact process data is in the process menu.",
             "Карточки видны в режиме «Всегда видны». CPU — доля всех логических ядер; RAM — RSS с логарифмической шкалой. Точные данные в меню процесса.")))
         let base = DockMagnificationLayout.baseSize(panelHeight: value.height)
