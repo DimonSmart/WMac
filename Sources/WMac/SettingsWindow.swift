@@ -178,6 +178,30 @@ import ServiceManagement
         for control in [height as NSControl, magnification, theme, opacity] { control.isEnabled = runtime.settings.ready }
         magnification.isEnabled = runtime.settings.ready && value.buttonStyle == .iconsOnly
         let behavior = section(tr("Behavior", "Поведение"))
+        behavior.addArrangedSubview(text(tr("Taskbar Grouping", "Группировка панели")))
+        let grouping = NSPopUpButton()
+        grouping.identifier = NSUserInterfaceItemIdentifier("taskbarGrouping")
+        let groupingLabels = [tr("By Process", "По процессу"), tr("By Application", "По приложению"), tr("By Window", "По окну")]
+        grouping.addItems(withTitles: groupingLabels)
+        grouping.selectItem(at: TaskbarGrouping.allCases.firstIndex(of: value.taskbarGrouping) ?? 0)
+        grouping.target = self; grouping.action = #selector(groupingChanged(_:))
+        grouping.isEnabled = runtime.settings.ready
+        behavior.addArrangedSubview(grouping)
+        behavior.addArrangedSubview(text(tr("Per-Application Grouping", "Группировка отдельных приложений")))
+        let groupingApps = Set(runtime.coordinator.pins.map { $0.pin.application } +
+            runtime.coordinator.snapshot.buttons.compactMap(\.application) + value.appGroupingPreferences.map(\.application))
+        for app in groupingApps.sorted(by: { $0.url.path < $1.url.path }) {
+            behavior.addArrangedSubview(text(app.url.deletingPathExtension().lastPathComponent))
+            let choice = NSPopUpButton()
+            choice.addItems(withTitles: [tr("Use global setting", "Общая настройка")] + groupingLabels)
+            for item in choice.itemArray { item.representedObject = app }
+            let mode = value.appGroupingPreferences.first { $0.application == app }?.mode
+            choice.selectItem(at: mode.flatMap { TaskbarGrouping.allCases.firstIndex(of: $0) }.map { $0 + 1 } ?? 0)
+            choice.target = self; choice.action = #selector(appGroupingChanged(_:))
+            choice.isEnabled = runtime.settings.ready
+            behavior.addArrangedSubview(choice)
+        }
+        behavior.addArrangedSubview(text(tr("By Window falls back to By Process when Accessibility is unavailable.", "Без Универсального доступа режим «По окну» использует представление по процессам.")))
         behavior.addArrangedSubview(text(tr("Shift-click always requests a new independent instance.", "Shift + клик всегда запрашивает новый независимый экземпляр.")))
         toggle(behavior, tr("Middle-click requests a new instance", "Средний клик запрашивает новый экземпляр"), value.middleClick) { [weak self] on in self?.runtime.settings.edit { $0.middleClick = on } }
         behavior.addArrangedSubview(text(tr("Click an instance to switch to it; click the active instance again to minimize its window. Window control requires Accessibility. Without it, the exact process is activated.", "Нажмите на экземпляр, чтобы переключиться на него; повторное нажатие на активный экземпляр свернёт его окно. Для управления окнами нужен Универсальный доступ. Без него активируется точный процесс.")))
@@ -246,6 +270,17 @@ import ServiceManagement
             }
             if let root = tabs.selectedTabViewItem?.view, let next = matching(root) { window?.makeFirstResponder(next) }
         }
+    }
+    @objc private func groupingChanged(_ sender: NSPopUpButton) {
+        guard TaskbarGrouping.allCases.indices.contains(sender.indexOfSelectedItem) else { return }
+        let mode = TaskbarGrouping.allCases[sender.indexOfSelectedItem]
+        runtime.settings.edit { $0.taskbarGrouping = mode }
+    }
+    @objc private func appGroupingChanged(_ sender: NSPopUpButton) {
+        guard let app = sender.selectedItem?.representedObject as? AppDefinition else { return }
+        let index = sender.indexOfSelectedItem - 1
+        let mode = TaskbarGrouping.allCases.indices.contains(index) ? TaskbarGrouping.allCases[index] : nil
+        runtime.settings.edit { $0.setGroupingOverride(mode, for: app) }
     }
     @objc private func buttonStyleChanged(_ sender: NSPopUpButton) {
         guard TaskbarButtonStyle.allCases.indices.contains(sender.indexOfSelectedItem) else { return }

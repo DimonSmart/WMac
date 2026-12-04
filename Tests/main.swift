@@ -82,6 +82,29 @@ presentation.apply([three, recycled], active: nil)
 check(presentation.instanceName(two.id) == nil && presentation.instanceName(recycled.id) == nil &&
       !presentation.renameInstance(two.id, to: "Stale"), "rename cannot leak across PID reuse")
 
+let groupingState = TaskbarCoordinator()
+groupingState.apply([one, two, elsewhere], active: two.id)
+let originalLayout = groupingState.savedLayout
+var groupingSettings = WMacSettings(); groupingSettings.taskbarGrouping = .byApplication
+groupingState.configureGrouping(groupingSettings)
+let group = groupingState.snapshot.buttons.first { $0.application == a }!
+check(group.memberIDs.count == 2 && group.isActive && groupingState.snapshot.buttons.count == 2 &&
+      group.instance == nil, "application grouping is a projection with no ambiguous process action")
+groupingSettings.setGroupingOverride(.byWindow, for: a)
+groupingState.configureGrouping(groupingSettings)
+check(groupingState.snapshot.buttons.count == 3, "window grouping falls back to process before enumeration")
+let firstWindow = WindowReference(id: UUID(), instance: one.id, title: "First", isMinimized: false, isFocused: true, canMinimize: true)
+let secondWindow = WindowReference(id: UUID(), instance: one.id, title: "Second", isMinimized: true, isFocused: false, canMinimize: true)
+groupingState.setWindowProjection([one.id: [firstWindow, secondWindow]])
+check(groupingState.snapshot.buttons.contains { $0.id == .window(secondWindow.identity) } &&
+      groupingState.snapshot.buttons.count == 4, "window projection includes minimized windows and no-window process fallback")
+let windowButton = groupingState.snapshot.buttons.first { $0.id == .window(firstWindow.identity) }!
+check(windowButton.displayTitle(style: .windowTitles, windowTitle: "Other") == "First", "window button uses its own title")
+groupingState.setWindowProjection([:])
+check(!ButtonCapture(windowButton).matches(groupingState.snapshot), "vanished window rejects captured actions")
+groupingState.configureGrouping(WMacSettings())
+check(groupingState.savedLayout == originalLayout && groupingState.snapshot.buttons.count == 3, "grouping preserves saved slots and default process mode")
+
 let directory = FileManager.default.temporaryDirectory.appendingPathComponent("wmac-model-\(UUID())")
 try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
 defer { try? FileManager.default.removeItem(at: directory) }

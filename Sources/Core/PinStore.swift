@@ -219,7 +219,7 @@ actor PinStore {
                     owner.lastSavedLayout = layout
                     for pin in additions { owner.coordinator.add(pin) }
                 case .remove(let capture):
-                    guard owner.valid(capture), case .pin(let id) = capture.button else { return }
+                    guard owner.valid(capture), let id = capture.pinID else { return }
                     let layout = owner.coordinator.layoutRemovingPin(id).compactMap(\.persistent)
                     try await owner.store.save(owner.coordinator.pins.filter { $0.pin.id != id }.map(\.pin), layout: layout)
                     owner.lastSavedLayout = layout; owner.coordinator.remove(id)
@@ -252,7 +252,7 @@ actor PinStore {
                         owner.lastSavedLayout = layout
                     }
                 case .placement(let capture, let placement):
-                    guard owner.valid(capture), case .pin(let id) = capture.button,
+                    guard owner.valid(capture), let id = capture.pinID,
                           let index = owner.coordinator.pins.firstIndex(where: { $0.pin.id == id }) else { return }
                     guard placement?.isValid ?? true else { throw PinStoreError.invalidState }
                     var pins = owner.coordinator.pins.map(\.pin)
@@ -261,7 +261,7 @@ actor PinStore {
                     try await owner.store.save(pins, layout: owner.coordinator.savedLayout)
                     owner.coordinator.setSavedWindowPlacement(id, to: placement)
                 case .relink(let capture, let url):
-                    guard owner.valid(capture), case .pin(let id) = capture.button,
+                    guard owner.valid(capture), let id = capture.pinID,
                           let index = owner.coordinator.pins.firstIndex(where: { $0.pin.id == id }) else { return }
                     guard let replacement = await owner.store.prepare(url: url),
                           !owner.coordinator.pins.contains(where: { $0.pin.id != id && $0.pin.application == replacement.pin.application }) else { throw PinStoreError.invalidState }

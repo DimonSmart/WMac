@@ -378,6 +378,7 @@ private let buttonDragType = NSPasteboard.PasteboardType("app.wmac.button")
     private var iconSource: NSImage?
     private var displayedIconSize: CGFloat = 0
     private var displayTitle: String?
+    private var memberCount = 0
     private(set) var draggedButton: ButtonCapture?
     init(runtime: TaskbarDelegate) {
         self.runtime = runtime; super.init(frame: .zero)
@@ -399,17 +400,18 @@ private let buttonDragType = NSPasteboard.PasteboardType("app.wmac.button")
     }
     func update(_ value: TaskbarButton) {
         capture = ButtonCapture(value)
+        memberCount = value.memberIDs.count
         let source = runtime.image(value)
         if source !== iconSource { image = source; iconSource = source }
         let pending = runtime.pendingCount(value.application)
         displayTitle = value.displayTitle(style: runtime.settings.value.buttonStyle, windowTitle: runtime.windowTitle(value.instance?.id))
-        let label = (value.availability == .missing ? tr("Application not found: ", "Приложение не найдено: ") : "") + (value.customName.map { $0 + " — " } ?? "") + value.name + (value.ordinal.map { tr(" — instance \($0)", " — экземпляр \($0)") } ?? "") + (value.instance.map { " — PID \($0.id.pid)" } ?? "")
+        let label = (value.availability == .missing ? tr("Application not found: ", "Приложение не найдено: ") : "") + (value.customName.map { $0 + " — " } ?? "") + value.name + (memberCount > 1 ? tr(" — \(memberCount) instances", " — экземпляров: \(memberCount)") : "") + (value.ordinal.map { tr(" — instance \($0)", " — экземпляр \($0)") } ?? "") + (value.instance.map { " — PID \($0.id.pid)" } ?? "")
         let hint = label + (runtime.windowTitle(value.instance?.id).map { " — " + $0 } ?? "") + (pending > 0 ? tr(" — pending: \(pending)", " — ожидание: \(pending)") : "")
         toolTip = runtime.previews.isShowing(ButtonCapture(value)) ? nil : hint
         setAccessibilityLabel(displayTitle.map { $0 + " — " + label } ?? label); setAccessibilityHelp(hint)
         setAccessibilityValue(value.isActive ? tr("Active", "Активен") : (pending > 0 ? tr("Pending", "Ожидание") : ""))
         layer?.backgroundColor = (value.isActive ? NSColor.controlAccentColor.withAlphaComponent(0.30) : NSColor.clear).cgColor
-        title = value.instance != nil ? "•" : ""; needsDisplay = true
+        title = !value.memberIDs.isEmpty ? "•" : ""; needsDisplay = true
     }
     override func draw(_ dirtyRect: NSRect) {
         let textMode = runtime.settings.value.buttonStyle != .iconsOnly
@@ -429,9 +431,19 @@ private let buttonDragType = NSPasteboard.PasteboardType("app.wmac.button")
                 width: max(0, bounds.width - left - 6), height: lineHeight),
                 withAttributes: [.font: font, .foregroundColor: NSColor.labelColor, .paragraphStyle: paragraph])
         }
+        if memberCount > 1 {
+            let count = String(memberCount)
+            let attributes: [NSAttributedString.Key: Any] = [.font: NSFont.monospacedDigitSystemFont(ofSize: 10, weight: .semibold), .foregroundColor: NSColor.white]
+            let size = (count as NSString).size(withAttributes: attributes)
+            let badge = NSRect(x: iconX + displayedIconSize - max(14, size.width + 6), y: bounds.maxY - 16,
+                               width: max(14, size.width + 6), height: 14)
+            NSColor.systemBlue.setFill()
+            NSBezierPath(roundedRect: badge, xRadius: 5, yRadius: 5).fill()
+            (count as NSString).draw(at: NSPoint(x: badge.midX - size.width / 2, y: badge.midY - size.height / 2), withAttributes: attributes)
+        }
         if let capture {
             let pending = runtime.pendingCount(capture.application)
-            if capture.instance != nil || pending > 0 {
+            if !capture.memberIDs.isEmpty || pending > 0 {
                 (pending > 0 ? NSColor.systemOrange : NSColor.controlAccentColor).setFill()
                 NSBezierPath(roundedRect: NSRect(x: iconX + displayedIconSize / 2 - 5, y: isFlipped ? bounds.maxY - 4 : 1, width: 10, height: 3), xRadius: 1.5, yRadius: 1.5).fill()
             }

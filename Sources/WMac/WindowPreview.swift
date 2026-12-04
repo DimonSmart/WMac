@@ -39,7 +39,7 @@ final class WindowPreviewController {
         if panel != nil { close() }
         pointerOnButton = true
         generation = UUID()
-        guard capture.instance != nil, !runtime.displays.hidden,
+        guard !capture.memberIDs.isEmpty, !runtime.displays.hidden,
               runtime.settings.value.hoverMode(for: capture.application) != .disabled else { return }
         source = button
         hoverTask = Task { [weak self, weak button] in
@@ -75,7 +75,7 @@ final class WindowPreviewController {
     }
 
     func reconcile() {
-        thumbnails.purge(live: Set(runtime.coordinator.snapshot.buttons.compactMap { $0.instance?.id }))
+        thumbnails.purge(live: Set(runtime.monitor.snapshot.map(\.id)))
         guard let current else { return }
         if (runtime.displays.hidden && !explicitOpen) || !runtime.valid(current) ||
            (source != nil && (source?.window == nil || source?.isHiddenOrHasHiddenAncestor == true)) { close() }
@@ -129,45 +129,25 @@ final class WindowPreviewController {
     }
 
     private func open(_ capture: ButtonCapture, source button: NSView?, explicit: Bool) async {
-        guard let id = capture.instance, runtime.valid(capture),
+        guard let id = capture.memberIDs.first, runtime.valid(capture),
               (explicit || !runtime.displays.hidden) else { return }
         let token = UUID()
         generation = token
-        let result = await runtime.accessibility.windows(for: id)
+        let result = await enumerate(capture)
         guard !Task.isCancelled, generation == token, runtime.valid(capture),
               (explicit || (pointerOnButton && self.source === button)) else { return }
-        let windows: [WindowReference]
-        let information: String?
-        let enumerationComplete: Bool
-        let dataAvailable: Bool
-        switch result {
-        case .windows(let values, let diagnostics):
-            windows = values
-            recordEnumeration(diagnostics, instance: id)
-            enumerationComplete = diagnostics.status != .partial
-            dataAvailable = true
-            information = diagnostics.status == .partial
-                ? (values.isEmpty
-                   ? tr("No confirmed windows; the window list is incomplete.", "Нет подтверждённых окон; список неполный.")
-                   : tr("Some windows are unavailable; thumbnails are withheld.", "Часть окон недоступна; миниатюры временно скрыты."))
-                : (values.isEmpty ? tr("No manageable windows", "Нет управляемых окон") : nil)
-            if !explicit && !runtime.settings.value.shouldPreview(values.count, app: capture.application) { return }
-        case .unavailable(let reason, let diagnostics):
-            thumbnails.axUnavailable(instance: id, reason: reason, diagnostics: diagnostics)
-            lastEnumerationDiagnostics = diagnostics
-            enumerationComplete = false
-            dataAvailable = false
-            guard explicit else { return }
-            windows = []
-            information = runtime.permissions.trusted
-                ? tr("Window list is temporarily unavailable.", "Список окон временно недоступен.")
-                : tr("Accessibility is required to enumerate windows.", "Для списка окон нужен Универсальный доступ.")
-        }
+        let windows = result.windows
+        let enumerationComplete = result.complete
+        let dataAvailable = result.available
+        let information = !dataAvailable ? tr("Window list is unavailable.", "Список окон недоступен.") :
+            (!enumerationComplete ? tr("Window list is incomplete.", "Список окон неполный.") :
+                (windows.isEmpty ? tr("No manageable windows", "Нет управляемых окон") : nil))
+        if !explicit && !runtime.settings.value.shouldPreview(windows.count, app: capture.application) { return }
 
         let target = runtime.coordinator.snapshot.buttons.first(where: { $0.id == capture.button })
         let name = (target?.name ?? tr("Application", "Приложение")) +
             (target?.ordinal.map { tr(" — instance \($0)", " — экземпляр \($0)") } ?? "")
-        let view = WindowPreviewView(name: name, windows: windows, information: information)
+        let view = WindowPreviewView(name: name, windows: windows, information: information, showInstances: capture.memberIDs.count > 1)
         view.onSelect = { [weak self] window in self?.select(window, capture: capture) }
         view.onCloseWindow = { [weak self] window in self?.closeWindow(window, capture: capture) }
         view.onRefresh = { [weak self] in self?.openExplicit(capture) }
@@ -207,23 +187,23 @@ final class WindowPreviewController {
             if let first = view.cards.first { popup.makeFirstResponder(first.focusTarget) }
         }
 
-        if enumerationComplete { startImages(windows, instance: id, capture: capture, token: token) }
+        if enumerationComplete { startImages(result.allWindows, instance: id, capture: capture, token: token) }
         if panel != nil {
-            listenerTask = Task { [weak self] in
+            if capture.memberIDs.count == 1 { listenerTask = Task { [weak self] in
                 guard let self else { return }
                 let listenerID = await self.runtime.accessibility.listen(id) { [weak self] in
                     Task { @MainActor [weak self] in self?.scheduleRefresh(instance: id, capture: capture) }
                 }
-                if Task.isCancelled || self.panel == nil || self.current?.instance != id {
+                if Task.isCancelled || self.panel == nil || self.current?.button != capture.button {
                     await self.runtime.accessibility.stopListening(id, token: listenerID)
                     return
                 }
                 self.listening = (id, listenerID)
-            }
+            } }
             snapshotTask = Task { [weak self] in
                 while !Task.isCancelled {
                     try? await Task.sleep(for: .seconds(2))
-                    guard !Task.isCancelled, let self, self.current?.instance == id,
+                    guard !Task.isCancelled, let self, self.current?.button == capture.button,
                           self.runtime.valid(capture), self.panel != nil else { return }
                     self.scheduleRefresh(instance: id, capture: capture)
                 }
@@ -232,60 +212,57 @@ final class WindowPreviewController {
     }
 
     private func scheduleRefresh(instance id: InstanceID, capture: ButtonCapture) {
-        guard current?.instance == id, panel != nil, runtime.valid(capture) else { return }
+        guard current?.button == capture.button, panel != nil, runtime.valid(capture) else { return }
         refreshRequest &+= 1
         let request = refreshRequest
         let token = generation
         Task { [weak self] in
             guard let self else { return }
-            let latest = await self.runtime.accessibility.windows(for: id)
+            let latest = await self.enumerate(capture)
             guard !Task.isCancelled, self.refreshRequest == request, self.generation == token,
-                  self.panel != nil, self.current?.instance == id, self.runtime.valid(capture) else { return }
+                  self.panel != nil, self.current?.button == capture.button, self.runtime.valid(capture) else { return }
             if !CGPreflightScreenCaptureAccess() {
-                self.thumbnails.clear()
-                self.imageTask?.cancel()
-                self.content?.clearImages()
-                self.content?.setPermissionHint(allowImages: self.runtime.settings.value.showWindowThumbnails,
-                                                axTrusted: self.runtime.permissions.trusted)
+                self.thumbnails.clear(); self.imageTask?.cancel(); self.content?.clearImages()
             }
-            switch latest {
-            case .unavailable(let reason, let diagnostics):
-                if !self.axTemporarilyUnavailable {
-                    self.thumbnails.axUnavailable(instance: id, reason: reason, diagnostics: diagnostics)
-                    self.lastEnumerationDiagnostics = diagnostics
-                    self.axTemporarilyUnavailable = true
-                    self.axEnumerationIncomplete = false
-                    self.generation = UUID()
-                    self.imageTask?.cancel()
-                    self.thumbnails.clear()
-                    self.content?.clearImages()
-                    self.content?.setDataUnavailable(true)
-                }
-            case .windows(let updated, let diagnostics):
-                self.recordEnumeration(diagnostics, instance: id)
-                let incomplete = diagnostics.status == .partial
-                let recovered = self.axTemporarilyUnavailable || self.axEnumerationIncomplete
-                let wasIncomplete = self.axEnumerationIncomplete
-                self.axTemporarilyUnavailable = false
-                self.axEnumerationIncomplete = incomplete
-                if let view = self.content {
-                    let changed = view.reconcile(updated)
-                    view.setDataUnavailable(false)
-                    view.setEnumerationIncomplete(incomplete)
-                    view.setPermissionHint(allowImages: self.runtime.settings.value.showWindowThumbnails,
-                                           axTrusted: self.runtime.permissions.trusted)
-                    if incomplete && (!wasIncomplete || changed) || !incomplete && (changed || recovered) {
-                        self.generation = UUID()
-                        self.imageTask?.cancel()
-                        // Other AX windows can make an unchanged card's former
-                        // graphical match ambiguous. Clear every previous image.
-                        view.clearImages()
-                        self.thumbnails.clear()
-                        if !incomplete { self.startImages(updated, instance: id, capture: capture, token: self.generation) }
-                    }
-                }
+            let recovered = self.axTemporarilyUnavailable || self.axEnumerationIncomplete
+            let wasIncomplete = self.axEnumerationIncomplete
+            self.axTemporarilyUnavailable = !latest.available
+            self.axEnumerationIncomplete = !latest.complete
+            guard let view = self.content else { return }
+            if !latest.available {
+                self.imageTask?.cancel(); self.thumbnails.clear(); view.clearImages()
+                view.setDataUnavailable(true)
+                return
+            }
+            let changed = view.reconcile(latest.windows)
+            view.setDataUnavailable(false)
+            view.setEnumerationIncomplete(!latest.complete)
+            view.setPermissionHint(allowImages: self.runtime.settings.value.showWindowThumbnails,
+                                   axTrusted: self.runtime.permissions.trusted)
+            if (!latest.complete && (!wasIncomplete || changed)) || (latest.complete && (changed || recovered)) {
+                self.generation = UUID(); self.imageTask?.cancel(); view.clearImages(); self.thumbnails.clear()
+                if latest.complete { self.startImages(latest.allWindows, instance: id, capture: capture, token: self.generation) }
             }
         }
+    }
+
+    private func enumerate(_ capture: ButtonCapture) async -> (windows: [WindowReference], allWindows: [WindowReference], available: Bool, complete: Bool) {
+        var all: [WindowReference] = []
+        var available = false
+        var complete = true
+        for id in capture.memberIDs {
+            switch await runtime.accessibility.windows(for: id) {
+            case .windows(let values, let diagnostics):
+                recordEnumeration(diagnostics, instance: id)
+                all += values; available = true
+                if diagnostics.status == .partial { complete = false }
+            case .unavailable(let reason, let diagnostics):
+                thumbnails.axUnavailable(instance: id, reason: reason, diagnostics: diagnostics)
+                complete = false
+            }
+        }
+        let visible = capture.window.map { target in all.filter { $0.identity == target.identity } } ?? all
+        return (visible, all, available, complete)
     }
 
     private func recordEnumeration(_ diagnostics: AXEnumerationDiagnostics, instance: InstanceID) {
@@ -299,7 +276,10 @@ final class WindowPreviewController {
         imageTask?.cancel()
         imageTask = Task { [weak self] in
             guard let self else { return }
-            await self.thumbnails.load(windows, instance: instance, accessibility: self.runtime.accessibility,
+            for id in capture.memberIDs {
+            let processWindows = windows.filter { $0.instance == id }
+            guard !processWindows.isEmpty else { continue }
+            await self.thumbnails.load(processWindows, instance: id, accessibility: self.runtime.accessibility,
                                        stillCurrent: { [weak self] in
                 guard let self else { return false }
                 return self.generation == token && self.panel != nil && self.runtime.valid(capture)
@@ -310,13 +290,14 @@ final class WindowPreviewController {
                 guard let self, self.generation == token else { return }
                 self.content?.clearImage(for: reference)
             })
+            }
         }
     }
 
     private func select(_ window: WindowReference, capture: ButtonCapture) {
         close()
         Task { @MainActor [weak self] in
-            guard let self, self.runtime.valid(capture), capture.instance == window.instance else { return }
+            guard let self, self.runtime.valid(capture), capture.memberIDs.contains(window.instance) && (capture.window == nil || capture.window?.identity == window.identity) else { return }
             let result = await self.runtime.accessibility.select(window)
             if result.outcome != .restored {
                 self.runtime.notify(tr("Window unavailable", "Окно недоступно"), result.message)
@@ -326,7 +307,7 @@ final class WindowPreviewController {
 
     private func closeWindow(_ window: WindowReference, capture: ButtonCapture) {
         Task { @MainActor [weak self] in
-            guard let self, self.runtime.valid(capture), capture.instance == window.instance else { return }
+            guard let self, self.runtime.valid(capture), capture.memberIDs.contains(window.instance) && (capture.window == nil || capture.window?.identity == window.identity) else { return }
             let result = await self.runtime.accessibility.close(window)
             if result.outcome != .closeRequested {
                 self.runtime.notify(tr("Could not close window", "Не удалось закрыть окно"), result.message)
@@ -398,10 +379,12 @@ private final class WindowPreviewCard: NSView {
     private let titleField = NSTextField(labelWithString: "")
     private let stateField = NSTextField(labelWithString: "")
     private let closeControl = NSButton(frame: .zero)
+    private let showInstance: Bool
     var choose: ((WindowReference) -> Void)?
     var closeWindow: ((WindowReference) -> Void)?
     var focusTarget: NSView { selectControl }
-    init(_ reference: WindowReference) {
+    init(_ reference: WindowReference, showInstance: Bool) {
+        self.showInstance = showInstance
         windowReference = reference
         super.init(frame: NSRect(x: 0, y: 0, width: 232, height: 190))
         wantsLayer = true
@@ -421,7 +404,7 @@ private final class WindowPreviewCard: NSView {
         picture.toolTip = tr("Thumbnail unavailable", "Миниатюра недоступна")
         titleField.frame = NSRect(x: 8, y: 22, width: 216, height: 20)
         titleField.lineBreakMode = .byTruncatingTail
-        titleField.stringValue = reference.title
+        titleField.stringValue = reference.title + (showInstance ? " — PID \(reference.instance.pid)" : "")
         stateField.frame = NSRect(x: 8, y: 3, width: 216, height: 17)
         stateField.font = .systemFont(ofSize: 11)
         stateField.textColor = .secondaryLabelColor
@@ -451,7 +434,7 @@ private final class WindowPreviewCard: NSView {
     func update(_ reference: WindowReference) {
         if reference.captureState != windowReference.captureState { clearImage() }
         windowReference = reference
-        titleField.stringValue = reference.title
+        titleField.stringValue = reference.title + (showInstance ? " — PID \(reference.instance.pid)" : "")
         selectControl.toolTip = reference.title
         selectControl.setAccessibilityLabel(reference.title + (reference.isMinimized ? tr(", minimized", ", свёрнуто") : "") +
                                            (reference.isFocused ? tr(", active", ", активно") : ""))
@@ -476,6 +459,7 @@ private final class WindowPreviewCard: NSView {
 private final class WindowPreviewView: NSView {
     private let header = NSTextField(labelWithString: "")
     private let name: String
+    private let showInstances: Bool
     private let info = NSTextField(labelWithString: "")
     private let permission = NSButton(title: "", target: nil, action: nil)
     private let scroll = NSScrollView()
@@ -489,8 +473,8 @@ private final class WindowPreviewView: NSView {
     var onExit: (() -> Void)?
     private var area: NSTrackingArea?
 
-    init(name: String, windows: [WindowReference], information: String?) {
-        self.name = name
+    init(name: String, windows: [WindowReference], information: String?, showInstances: Bool = false) {
+        self.name = name; self.showInstances = showInstances
         let width = CGFloat(min(3, max(1, windows.count))) * 240 + 16
         super.init(frame: NSRect(x: 0, y: 0, width: max(280, width), height: 278))
         wantsLayer = true
@@ -521,7 +505,7 @@ private final class WindowPreviewView: NSView {
         addSubview(scroll)
         strip.frame = NSRect(x: 0, y: 0, width: CGFloat(max(windows.count, 1)) * 240, height: 198)
         for (index, window) in windows.enumerated() {
-            let card = WindowPreviewCard(window)
+            let card = WindowPreviewCard(window, showInstance: showInstances)
             card.frame.origin = NSPoint(x: CGFloat(index) * 240 + 4, y: 4)
             card.choose = { [weak self] value in self?.onSelect?(value) }
             card.closeWindow = { [weak self] value in self?.onCloseWindow?(value) }
@@ -565,7 +549,7 @@ private final class WindowPreviewView: NSView {
             if let latest = updatedByID[card.windowReference.id] { card.update(latest) }
         }
         for window in windows where !cards.contains(where: { $0.windowReference.id == window.id }) {
-            let card = WindowPreviewCard(window)
+            let card = WindowPreviewCard(window, showInstance: showInstances)
             card.choose = { [weak self] value in self?.onSelect?(value) }
             card.closeWindow = { [weak self] value in self?.onCloseWindow?(value) }
             strip.addSubview(card); cards.append(card)
