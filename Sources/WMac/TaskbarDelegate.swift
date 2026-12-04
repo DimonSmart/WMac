@@ -284,6 +284,7 @@ func tr(_ en: String, _ ru: String) -> String {
                 let live = Set(self.monitor.snapshot.map(\.id))
                 self.resourceReadings = readings.filter { live.contains($0.key) }
                 self.displays.updateResources()
+                self.previews.updateResources()
                 try? await Task.sleep(for: .seconds(2))
             }
         }

@@ -528,5 +528,19 @@ check(PanelRegions(width: 480, contentWidth: 400, height: 40).clockFontSize <
       PanelRegions(width: 480, contentWidth: 400, height: 64).clockFontSize, "clock font scales with height")
 try testApplicationUpdates(check)
 try await testUpdateDiskImage(check)
+let selectorBounds = CGRect(x: 0, y: 0, width: 220, height: 126)
+let zones: [(CGPoint, WindowArrangement)] = [
+    (.init(x: 110, y: 63), .maximize), (.init(x: 110, y: 81), .maximize),
+    (.init(x: 30, y: 65), .left), (.init(x: 190, y: 63), .right),
+    (.init(x: 112, y: 10), .top), (.init(x: 110, y: 117), .bottom),
+    (.init(x: 30, y: 10), .topLeft), (.init(x: 190, y: 10), .topRight),
+    (.init(x: 30, y: 110), .bottomLeft), (.init(x: 190, y: 110), .bottomRight)
+]
+for (point, expected) in zones {
+    check(ScreenPositionSelector.arrangement(at: point, in: selectorBounds) == expected, "hover selector resolves \(expected)")
+}
+check(ScreenPositionSelector.arrangement(at: CGPoint(x: -1, y: 63), in: selectorBounds) == nil, "outside selector has no action")
+check(ScreenPositionSelector.arrangement(at: .zero, in: .zero) == nil, "empty selector has no action")
+check(ScreenPositionSelector.arrangement(at: CGPoint(x: 54, y: 30), in: CGRect(x: 0, y: 0, width: 108, height: 60)) == .maximize, "compact selector retains central hit target")
 print("UNIT RESULT failures=\(failures)")
 exit(failures == 0 ? 0 : 1)

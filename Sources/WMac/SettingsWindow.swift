@@ -157,10 +157,10 @@ import ServiceManagement
         appearance.addArrangedSubview(text(tr("Panel height: \(Int(value.height)) pt", "Высота панели: \(Int(value.height)) пт")))
         let height = LiveSettingsSlider(value: value.height, minValue: 40, maxValue: 64, target: self, action: #selector(heightChanged(_:)))
         height.identifier = NSUserInterfaceItemIdentifier("height"); height.isContinuous = true; height.numberOfTickMarks = 25; height.allowsTickMarkValuesOnly = true; height.setAccessibilityLabel(tr("Panel height", "Высота панели")); height.widthAnchor.constraint(equalToConstant: 380).isActive = true; appearance.addArrangedSubview(height)
-        appearance.addArrangedSubview(text(tr("Process Resource Indicators", "Индикаторы ресурсов процессов")))
+        appearance.addArrangedSubview(text(tr("Process Resource Monitoring", "Мониторинг ресурсов процессов")))
         let resourceMode = NSPopUpButton()
         resourceMode.identifier = NSUserInterfaceItemIdentifier("resourceIndicators")
-        resourceMode.addItems(withTitles: [tr("Disabled", "Отключено"), tr("On demand", "По запросу"), tr("Always visible", "Всегда видны")])
+        resourceMode.addItems(withTitles: [tr("Disabled", "Отключено"), tr("On demand", "По запросу"), tr("On hover (live)", "При наведении (в реальном времени)")])
         resourceMode.selectItem(at: ProcessResourceIndicators.allCases.firstIndex(of: value.resourceIndicators) ?? 1)
         resourceMode.target = self; resourceMode.action = #selector(resourceIndicatorsChanged(_:))
         resourceMode.isEnabled = runtime.settings.ready
