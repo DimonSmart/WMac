@@ -157,6 +157,16 @@ import ServiceManagement
         appearance.addArrangedSubview(text(tr("Panel height: \(Int(value.height)) pt", "Высота панели: \(Int(value.height)) пт")))
         let height = LiveSettingsSlider(value: value.height, minValue: 40, maxValue: 64, target: self, action: #selector(heightChanged(_:)))
         height.identifier = NSUserInterfaceItemIdentifier("height"); height.isContinuous = true; height.numberOfTickMarks = 25; height.allowsTickMarkValuesOnly = true; height.setAccessibilityLabel(tr("Panel height", "Высота панели")); height.widthAnchor.constraint(equalToConstant: 380).isActive = true; appearance.addArrangedSubview(height)
+        appearance.addArrangedSubview(text(tr("Process Resource Indicators", "Индикаторы ресурсов процессов")))
+        let resourceMode = NSPopUpButton()
+        resourceMode.identifier = NSUserInterfaceItemIdentifier("resourceIndicators")
+        resourceMode.addItems(withTitles: [tr("Disabled", "Отключено"), tr("On demand", "По запросу"), tr("Always visible", "Всегда видны")])
+        resourceMode.selectItem(at: ProcessResourceIndicators.allCases.firstIndex(of: value.resourceIndicators) ?? 1)
+        resourceMode.target = self; resourceMode.action = #selector(resourceIndicatorsChanged(_:))
+        resourceMode.isEnabled = runtime.settings.ready
+        appearance.addArrangedSubview(resourceMode)
+        appearance.addArrangedSubview(text(tr("Blue: CPU (one core = 100%). Purple: RSS relative to system RAM. Details in the process menu.",
+            "Синий: CPU (одно ядро = 100%). Фиолетовый: RSS относительно ОЗУ. Подробности в меню процесса.")))
         let base = DockMagnificationLayout.baseSize(panelHeight: value.height)
         let magnificationLabel = value.magnification == 0 ? tr("Off", "Выкл.") : "\(Int(value.maximumIconSize)) pt"
         appearance.addArrangedSubview(text(tr("Magnification: \(magnificationLabel)", "Увеличение: \(magnificationLabel)")))
@@ -279,6 +289,11 @@ import ServiceManagement
             }
             if let root = tabs.selectedTabViewItem?.view, let next = matching(root) { window?.makeFirstResponder(next) }
         }
+    }
+    @objc private func resourceIndicatorsChanged(_ sender: NSPopUpButton) {
+        guard ProcessResourceIndicators.allCases.indices.contains(sender.indexOfSelectedItem) else { return }
+        let mode = ProcessResourceIndicators.allCases[sender.indexOfSelectedItem]
+        runtime.settings.edit { $0.resourceIndicators = mode }
     }
     @objc private func previewLayoutChanged(_ sender: NSPopUpButton) {
         guard PreviewLayout.allCases.indices.contains(sender.indexOfSelectedItem) else { return }

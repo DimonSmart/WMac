@@ -35,6 +35,7 @@ struct MenuCommand { let capture: ButtonCapture; let action: String }
         render(runtime.coordinator.snapshot)
     }
     func render(_ snapshot: TaskbarSnapshot) { for panel in panels.values { panel.bar.render(snapshot) } }
+    func updateResources() { for panel in panels.values { panel.bar.updateResourceIndicators() } }
     func anchor(for capture: ButtonCapture) -> NSView? {
         let choices = panels.values.compactMap { $0.bar.anchor(for: capture) }.filter { view in
             guard view.window?.isVisible == true, !view.isHiddenOrHasHiddenAncestor else { return false }

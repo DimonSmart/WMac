@@ -68,6 +68,10 @@ func tr(_ en: String, _ ru: String) -> String {
     private var projectionTask: Task<Void, Never>?
     private var projectionRequests: [InstanceID: Date] = [:]
     private var projectionListeners: [InstanceID: UUID] = [:]
+    private let resourceSampler = ProcessResourceSampler()
+    private var resourceTask: Task<Void, Never>?
+    private var resourceReadings: [InstanceID: ProcessResourceReading] = [:]
+    private var currentResourceMode: ProcessResourceIndicators = .onDemand
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         if let index = CommandLine.arguments.firstIndex(of: "--updated-from-pid"),
@@ -110,6 +114,9 @@ func tr(_ en: String, _ ru: String) -> String {
         monitor.changed = { [weak self] values in
             guard let self else { return }
             coordinator.apply(values, active: monitor.activeInstance)
+            let live = Set(values.map(\.id))
+            resourceReadings = resourceReadings.filter { live.contains($0.key) }
+            Task { await resourceSampler.prune(live: live) }
         }
         coordinator.changed = { [weak self] _ in self?.render() }
         coordinator.discoveredLayout = { [weak self] in self?.pinMutations.synchronizeLayout() }
@@ -137,6 +144,7 @@ func tr(_ en: String, _ ru: String) -> String {
         settings.changed = { [weak self] in
             guard let self else { return }
             coordinator.configureGrouping(settings.value)
+            configureResourceMonitoring()
             displays.reconcile()
             render()
             previews.settingsChanged()
@@ -256,6 +264,84 @@ func tr(_ en: String, _ ru: String) -> String {
             coordinator.setWindowProjection(results.filter { current.contains($0.key) })
             projectionTask = nil
             refreshWindowProjection()
+        }
+    }
+    private func configureResourceMonitoring() {
+        let mode = settings.value.resourceIndicators
+        guard mode != currentResourceMode else { return }
+        currentResourceMode = mode
+        resourceTask?.cancel(); resourceTask = nil
+        resourceReadings.removeAll()
+        displays.updateResources()
+        guard mode == .alwaysVisible else { return }
+        resourceTask = Task { [weak self] in
+            while !Task.isCancelled {
+                guard let self, self.settings.value.resourceIndicators == .alwaysVisible else { return }
+                let ids = Set(self.monitor.snapshot.map(\.id))
+                let readings = await self.resourceSampler.sample(ids, live: ids)
+                guard !Task.isCancelled, self.settings.value.resourceIndicators == .alwaysVisible else { return }
+                let live = Set(self.monitor.snapshot.map(\.id))
+                self.resourceReadings = readings.filter { live.contains($0.key) }
+                self.displays.updateResources()
+                try? await Task.sleep(for: .seconds(2))
+            }
+        }
+    }
+
+    func resourceSummary(_ ids: [InstanceID]) -> ProcessResourceAggregate? {
+        guard settings.value.resourceIndicators == .alwaysVisible, !ids.isEmpty else { return nil }
+        return ProcessResourceAggregate.calculate(ids: ids, readings: resourceReadings)
+    }
+    private func cpuText(_ value: Double?) -> String {
+        value.map { String(format: "%.1f%%", $0) } ?? "—"
+    }
+    private func memoryText(_ value: UInt64?) -> String {
+        value.map { ByteCountFormatter.string(fromByteCount: Int64(clamping: $0), countStyle: .memory) } ?? "—"
+    }
+    func resourceHint(_ summary: ProcessResourceAggregate) -> String {
+        "CPU: " + cpuText(summary.cpuPercent) + " · " +
+            (summary.instanceCount > 1 ? tr("Sum RSS", "Сумма RSS") : "RSS") + ": " + memoryText(summary.rssBytes)
+    }
+    private func resourceStatus(_ value: ProcessResourceStatus) -> String {
+        switch value {
+        case .running: return tr("Running", "Запущен")
+        case .launching: return tr("Launching", "Запускается")
+        case .unavailable: return tr("Unavailable", "Недоступно")
+        }
+    }
+    private func uptimeText(_ value: TimeInterval?) -> String {
+        guard let value, value.isFinite, value >= 0 else { return "—" }
+        let seconds = Int(value)
+        return String(format: "%d:%02d:%02d", seconds / 3600, seconds / 60 % 60, seconds % 60)
+    }
+    private func showProcessInformation(_ capture: ButtonCapture) {
+        guard valid(capture), settings.value.resourceIndicators != .disabled else { return }
+        Task { [weak self] in
+            guard let self else { return }
+            let ids = Set(capture.memberIDs)
+            let live = Set(monitor.snapshot.map(\.id))
+            var readings = resourceReadings.filter { ids.contains($0.key) }
+            if readings.count != ids.count || readings.values.contains(where: { $0.cpuPercent == nil }) {
+                readings = await resourceSampler.sample(ids, live: live)
+                if readings.values.contains(where: { $0.cpuPercent == nil && $0.status != .unavailable }) {
+                    try? await Task.sleep(for: .milliseconds(500))
+                    guard valid(capture), settings.value.resourceIndicators != .disabled else { return }
+                    readings = await resourceSampler.sample(ids, live: Set(monitor.snapshot.map(\.id)))
+                }
+            }
+            guard valid(capture), settings.value.resourceIndicators != .disabled else { return }
+            let summary = ProcessResourceAggregate.calculate(ids: capture.memberIDs, readings: readings)
+            var details = ids.count > 1 ? resourceHint(summary) + "\n\n" : ""
+            for id in capture.memberIDs {
+                let reading = readings[id] ?? .unavailable
+                let instance = monitor.snapshot.first { $0.id == id }
+                let name = coordinator.instanceName(id) ?? instance?.name ?? tr("Instance", "Экземпляр")
+                details += "\(name) — PID \(id.pid)\nCPU: \(cpuText(reading.cpuPercent)) · RSS: \(memoryText(reading.rssBytes))\n"
+                details += tr("Uptime (h:mm:ss): ", "Время работы (ч:мм:сс): ") + uptimeText(reading.uptime) + " · " + resourceStatus(reading.status) + "\n\n"
+            }
+            details += tr("100% CPU = one logical core. RSS is resident memory, not unique physical memory or Memory Footprint.",
+                          "100% CPU = одно логическое ядро. RSS — резидентная память, не уникальная физическая память и не Memory Footprint.")
+            showInfo(tr("Process information", "Сведения о процессах"), details)
         }
     }
     func image(_ button: TaskbarButton) -> NSImage { PanelIconSource(button).flatMap { images[$0] } ?? PanelIcons.fallback }
@@ -683,7 +769,11 @@ func tr(_ en: String, _ ru: String) -> String {
         func separator() { menu.addItem(.separator()) }
         action(capture.memberIDs.isEmpty ? "Open" : "Switch", capture.memberIDs.isEmpty ? "Открыть" : "Переключиться", "switch")
         action("New instance", "Новый экземпляр", "new")
-        if !capture.memberIDs.isEmpty { action("Windows…", "Окна…", "preview") }
+        if !capture.memberIDs.isEmpty {
+            action("Windows…", "Окна…", "preview")
+            action("Process information…", "Сведения о процессах…", "resources",
+                   enabled: settings.value.resourceIndicators != .disabled)
+        }
         if capture.instance != nil {
             action("Rename instance…", "Переименовать экземпляр…", "renameInstance")
             action("Reset instance name", "Сбросить имя экземпляра", "resetInstanceName",
@@ -746,6 +836,7 @@ func tr(_ en: String, _ ru: String) -> String {
                 pinMutations.submit(.placement(capture, saved))
             }
         case "forgetPlacement": pinMutations.submit(.placement(capture, nil))
+        case "resources": showProcessInformation(capture)
         case "groupGlobal", "groupApplication", "groupProcess", "groupWindow":
             if let app = capture.application {
                 let mode: TaskbarGrouping? = command.action == "groupApplication" ? .byApplication :
@@ -797,5 +888,5 @@ func tr(_ en: String, _ ru: String) -> String {
         return .terminateLater
     }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
-    func applicationWillTerminate(_ notification: Notification) { previews.close(); dockVisibility.restore(); clock?.invalidate(); monitor.stop(); displays.close(); for token in tokens { NotificationCenter.default.removeObserver(token) } }
+    func applicationWillTerminate(_ notification: Notification) { resourceTask?.cancel(); projectionTask?.cancel(); previews.close(); dockVisibility.restore(); clock?.invalidate(); monitor.stop(); displays.close(); for token in tokens { NotificationCenter.default.removeObserver(token) } }
 }

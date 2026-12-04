@@ -82,6 +82,20 @@ presentation.apply([three, recycled], active: nil)
 check(presentation.instanceName(two.id) == nil && presentation.instanceName(recycled.id) == nil &&
       !presentation.renameInstance(two.id, to: "Stale"), "rename cannot leak across PID reuse")
 
+let oldResource = ProcessResourceSample(timestamp: 10, cpuSeconds: 20, rssBytes: 100, uptime: 10, status: .running)
+let newResource = ProcessResourceSample(timestamp: 12, cpuSeconds: 23, rssBytes: 200, uptime: 12, status: .running)
+check(newResource.cpuPercent(since: oldResource) == 150 && oldResource.cpuPercent(since: nil) == nil,
+      "CPU is delta-based and can exceed one logical core")
+check(oldResource.cpuPercent(since: newResource) == nil, "invalid elapsed time and counter reset do not produce CPU data")
+let readings = [
+    one.id: ProcessResourceReading(cpuPercent: 150, rssBytes: 200, uptime: 12, status: .running),
+    two.id: ProcessResourceReading(cpuPercent: 25, rssBytes: 300, uptime: 12, status: .running)
+]
+let aggregate = ProcessResourceAggregate.calculate(ids: [one.id, one.id, two.id], readings: readings)
+check(aggregate.cpuPercent == 175 && aggregate.rssBytes == 500 && aggregate.instanceCount == 2,
+      "resource aggregation deduplicates processes represented by several windows")
+let partialResources = ProcessResourceAggregate.calculate(ids: [one.id, three.id], readings: readings)
+check(partialResources.cpuPercent == nil && partialResources.rssBytes == nil, "unknown samples are not silently counted as zero")
 let sourceArea = CGRect(x: 0, y: 0, width: 1200, height: 800)
 let negativeArea = CGRect(x: -1000, y: 20, width: 1000, height: 700)
 let movedWindow = WindowArrangement.movedFrame(CGRect(x: 800, y: 400, width: 400, height: 400),

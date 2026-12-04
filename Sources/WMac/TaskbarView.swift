@@ -230,6 +230,7 @@ import AppKit
         clock.stringValue = time + "\n" + format.string(from: now)
         place(); updateGeometry()
     }
+    func updateResourceIndicators() { for button in buttons.values { button.updateResources() } }
     func anchor(for capture: ButtonCapture) -> NSView? { buttons[capture.button] }
     private func place() {
         backdrop.frame = barRect
@@ -379,6 +380,8 @@ private let buttonDragType = NSPasteboard.PasteboardType("app.wmac.button")
     private var displayedIconSize: CGFloat = 0
     private var displayTitle: String?
     private var memberCount = 0
+    private var resourceSummary: ProcessResourceAggregate?
+    private var baseHint = ""
     private(set) var draggedButton: ButtonCapture?
     init(runtime: TaskbarDelegate) {
         self.runtime = runtime; super.init(frame: .zero)
@@ -406,12 +409,21 @@ private let buttonDragType = NSPasteboard.PasteboardType("app.wmac.button")
         let pending = runtime.pendingCount(value.application)
         displayTitle = value.displayTitle(style: runtime.settings.value.buttonStyle, windowTitle: runtime.windowTitle(value.instance?.id))
         let label = (value.availability == .missing ? tr("Application not found: ", "Приложение не найдено: ") : "") + (value.customName.map { $0 + " — " } ?? "") + value.name + (memberCount > 1 ? tr(" — \(memberCount) instances", " — экземпляров: \(memberCount)") : "") + (value.ordinal.map { tr(" — instance \($0)", " — экземпляр \($0)") } ?? "") + (value.instance.map { " — PID \($0.id.pid)" } ?? "")
-        let hint = label + (runtime.windowTitle(value.instance?.id).map { " — " + $0 } ?? "") + (pending > 0 ? tr(" — pending: \(pending)", " — ожидание: \(pending)") : "")
-        toolTip = runtime.previews.isShowing(ButtonCapture(value)) ? nil : hint
-        setAccessibilityLabel(displayTitle.map { $0 + " — " + label } ?? label); setAccessibilityHelp(hint)
+        let hint = label + ((value.window?.title ?? runtime.windowTitle(value.instance?.id)).map { " — " + $0 } ?? "") + (pending > 0 ? tr(" — pending: \(pending)", " — ожидание: \(pending)") : "")
+        baseHint = hint
+        setAccessibilityLabel(displayTitle.map { $0 + " — " + label } ?? label)
+        updateResources()
         setAccessibilityValue(value.isActive ? tr("Active", "Активен") : (pending > 0 ? tr("Pending", "Ожидание") : ""))
         layer?.backgroundColor = (value.isActive ? NSColor.controlAccentColor.withAlphaComponent(0.30) : NSColor.clear).cgColor
         title = !value.memberIDs.isEmpty ? "•" : ""; needsDisplay = true
+    }
+    func updateResources() {
+        guard let capture else { return }
+        resourceSummary = runtime.resourceSummary(capture.memberIDs)
+        let hint = baseHint + (resourceSummary.map { "\n" + runtime.resourceHint($0) } ?? "")
+        toolTip = runtime.previews.isShowing(capture) ? nil : hint
+        setAccessibilityHelp(hint)
+        needsDisplay = true
     }
     override func draw(_ dirtyRect: NSRect) {
         let textMode = runtime.settings.value.buttonStyle != .iconsOnly
@@ -430,6 +442,24 @@ private let buttonDragType = NSPasteboard.PasteboardType("app.wmac.button")
             (displayTitle as NSString).draw(in: NSRect(x: left, y: (bounds.height - lineHeight) / 2,
                 width: max(0, bounds.width - left - 6), height: lineHeight),
                 withAttributes: [.font: font, .foregroundColor: NSColor.labelColor, .paragraphStyle: paragraph])
+        }
+        if let summary = resourceSummary {
+            let width = min(20, max(8, displayedIconSize * 0.46))
+            let x = iconX + 1
+            let y = isFlipped ? 2 : bounds.maxY - 5
+            func bar(_ value: Double?, at y: CGFloat, color: NSColor) {
+                let track = NSRect(x: x, y: y, width: width, height: 3)
+                NSColor.controlBackgroundColor.withAlphaComponent(0.9).setFill()
+                NSBezierPath(roundedRect: track, xRadius: 1.5, yRadius: 1.5).fill()
+                guard let value else { return }
+                let fraction = CGFloat(min(1, max(0, value)))
+                let fill = value > 0 ? min(width, max(1.5, width * fraction)) : 0
+                color.setFill()
+                NSBezierPath(roundedRect: NSRect(x: x, y: y, width: fill, height: 3), xRadius: 1.5, yRadius: 1.5).fill()
+            }
+            bar(summary.cpuPercent.map { $0 / 100 }, at: y, color: .systemBlue)
+            bar(summary.rssBytes.map { Double($0) / max(1, Double(ProcessInfo.processInfo.physicalMemory)) },
+                at: y + (isFlipped ? 4 : -4), color: .systemPurple)
         }
         if memberCount > 1 {
             let count = String(memberCount)

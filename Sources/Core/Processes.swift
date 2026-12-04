@@ -101,3 +101,99 @@ final class ProcessMonitor {
         tokens.removeAll()
     }
 }
+
+
+// A sample uses monotonic elapsed time and CPU time converted from Mach ticks.
+// 100% is one logical core; neither RSS nor CPU are attributed to individual windows.
+enum ProcessResourceStatus: String, Sendable {
+    case running, launching, unavailable
+}
+struct ProcessResourceSample: Sendable {
+    let timestamp: TimeInterval
+    let cpuSeconds: Double
+    let rssBytes: UInt64
+    let uptime: TimeInterval
+    let status: ProcessResourceStatus
+
+    func cpuPercent(since previous: Self?) -> Double? {
+        guard let previous else { return nil }
+        let elapsed = timestamp - previous.timestamp
+        let consumed = cpuSeconds - previous.cpuSeconds
+        guard elapsed > 0, elapsed <= 10, consumed >= 0,
+              elapsed.isFinite, consumed.isFinite else { return nil }
+        return consumed / elapsed * 100
+    }
+}
+struct ProcessResourceReading: Equatable, Sendable {
+    let cpuPercent: Double?
+    let rssBytes: UInt64?
+    let uptime: TimeInterval?
+    let status: ProcessResourceStatus
+    static let unavailable = Self(cpuPercent: nil, rssBytes: nil, uptime: nil, status: .unavailable)
+}
+struct ProcessResourceAggregate: Equatable, Sendable {
+    let cpuPercent: Double?
+    let rssBytes: UInt64?
+    let instanceCount: Int
+
+    static func calculate(ids: [InstanceID], readings: [InstanceID: ProcessResourceReading]) -> Self {
+        let unique = Set(ids)
+        let values = unique.compactMap { readings[$0] }
+        let cpu = values.compactMap(\.cpuPercent)
+        let memory = values.compactMap(\.rssBytes)
+        let cpuTotal = !unique.isEmpty && cpu.count == unique.count ? cpu.reduce(0, +) : nil
+        var rss: UInt64? = !unique.isEmpty && memory.count == unique.count ? 0 : nil
+        for bytes in memory {
+            if let total = rss {
+                let (sum, overflow) = total.addingReportingOverflow(bytes)
+                rss = overflow ? nil : sum
+            }
+        }
+        return Self(cpuPercent: cpuTotal, rssBytes: rss, instanceCount: unique.count)
+    }
+}
+
+/// All libproc reads are serialized off the UI actor. The lifetime resolver is
+/// the same one used by ProcessMonitor and Accessibility.
+actor ProcessResourceSampler {
+    private var previous: [InstanceID: ProcessResourceSample] = [:]
+    private let secondsPerTick: Double
+
+    init() {
+        var timebase = mach_timebase_info_data_t()
+        if mach_timebase_info(&timebase) == KERN_SUCCESS, timebase.denom != 0 {
+            secondsPerTick = Double(timebase.numer) / Double(timebase.denom) / 1_000_000_000
+        } else { secondsPerTick = 0 }
+    }
+
+    func prune(live: Set<InstanceID>) {
+        previous = previous.filter { live.contains($0.key) }
+    }
+    func sample(_ ids: Set<InstanceID>, live: Set<InstanceID>) -> [InstanceID: ProcessResourceReading] {
+        prune(live: live)
+        var results: [InstanceID: ProcessResourceReading] = [:]
+        for id in ids where live.contains(id) {
+            guard let value = read(id) else {
+                previous[id] = nil; results[id] = .unavailable; continue
+            }
+            results[id] = ProcessResourceReading(cpuPercent: value.cpuPercent(since: previous[id]),
+                rssBytes: value.rssBytes, uptime: value.uptime, status: value.status)
+            previous[id] = value
+        }
+        return results
+    }
+    private func read(_ id: InstanceID) -> ProcessResourceSample? {
+        guard let app = NSRunningApplication(processIdentifier: id.pid), !app.isTerminated,
+              ProcessLifetime.startDate(for: app) == id.startDate, secondsPerTick > 0 else { return nil }
+        var info = proc_taskinfo()
+        let size = Int32(MemoryLayout<proc_taskinfo>.size)
+        guard proc_pidinfo(id.pid, PROC_PIDTASKINFO, 0, &info, size) == size,
+              let current = NSRunningApplication(processIdentifier: id.pid), !current.isTerminated,
+              ProcessLifetime.startDate(for: current) == id.startDate else { return nil }
+        let cpuSeconds = (Double(info.pti_total_user) + Double(info.pti_total_system)) * secondsPerTick
+        return ProcessResourceSample(timestamp: ProcessInfo.processInfo.systemUptime,
+            cpuSeconds: cpuSeconds, rssBytes: info.pti_resident_size,
+            uptime: max(0, Date().timeIntervalSince(id.startDate)),
+            status: current.isFinishedLaunching ? .running : .launching)
+    }
+}
