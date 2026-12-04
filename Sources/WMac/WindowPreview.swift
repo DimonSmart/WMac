@@ -189,7 +189,7 @@ final class WindowPreviewController {
             if !self.runtime.permissions.trusted { self.runtime.requestPermission() }
             else { self.runtime.requestScreenRecording() }
         }
-        if !CGPreflightScreenCaptureAccess() { thumbnails.clear() }
+        if showWindows && !CGPreflightScreenCaptureAccess() { thumbnails.clear() }
         if showWindows && (listMode || information != nil || !runtime.settings.value.showWindowThumbnails || !CGPreflightScreenCaptureAccess()) {
             view.setPermissionHint(allowImages: !listMode && runtime.settings.value.showWindowThumbnails, axTrusted: runtime.permissions.trusted)
         }
@@ -499,6 +499,7 @@ private final class WindowPositionOverlay: NSView {
     private var pressed: WindowArrangement?
     private var tracking: NSTrackingArea?
     override var isFlipped: Bool { true }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
         if let tracking { removeTrackingArea(tracking) }
@@ -674,6 +675,7 @@ private final class WindowPreviewCard: NSView {
             item.target = self; item.representedObject = action; item.isEnabled = enabled
             menu.addItem(item)
         }
+        item(menu, tr("Maximize / Restore size", "Развернуть / восстановить размер"), .toggleMaximize)
         item(menu, tr("Restore previous size", "Восстановить предыдущий размер"), .arrange(.restore))
         let arrangeItem = NSMenuItem(title: tr("Arrange window", "Разместить окно"), action: nil, keyEquivalent: "")
         let arrange = NSMenu(); arrange.autoenablesItems = false
@@ -730,11 +732,18 @@ private final class WindowPreviewCard: NSView {
 
 @MainActor
 private final class HoverResourceCard: NSView {
-    var summary: ProcessResourceAggregate { didSet { needsDisplay = true } }
+    var summary: ProcessResourceAggregate { didSet { updateAccessibility(); needsDisplay = true } }
     let style: ResourceCardStyle
     init(summary: ProcessResourceAggregate, style: ResourceCardStyle, frame: NSRect) {
         self.summary = summary; self.style = style
         super.init(frame: frame)
+        setAccessibilityElement(true)
+        updateAccessibility()
+    }
+    private func updateAccessibility() {
+        let cpu = summary.cpuFraction(logicalCores: ProcessInfo.processInfo.activeProcessorCount).map { String(format: "%.1f%%", $0 * 100) } ?? "—"
+        let ram = summary.rssBytes.map { ByteCountFormatter.string(fromByteCount: Int64(clamping: $0), countStyle: .memory) } ?? "—"
+        setAccessibilityLabel("CPU: " + cpu + " · RAM (RSS): " + ram)
     }
     required init?(coder: NSCoder) { fatalError() }
     override func draw(_ dirtyRect: NSRect) {

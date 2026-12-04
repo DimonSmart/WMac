@@ -20,7 +20,6 @@ struct MenuCommand { let capture: ButtonCapture; let action: String }
             let panel = panels[layout.id] ?? TaskbarPanel(runtime: runtime)
             panels[layout.id] = panel
             var frame = layout.panelFrame(height: runtime.settings.value.height)
-            frame.size.height += runtime.settings.value.resourceCardSpace
             // Explicit developer harness for real overflow testing without fake buttons.
             if let index = CommandLine.arguments.firstIndex(of: "--panel-test-width"),
                CommandLine.arguments.indices.contains(index + 1),
