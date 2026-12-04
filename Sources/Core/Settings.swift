@@ -19,6 +19,11 @@ enum TaskbarButtonStyle: String, Codable, CaseIterable, Sendable {
 enum ProcessResourceIndicators: String, Codable, CaseIterable, Sendable {
     case disabled, onDemand, alwaysVisible
 }
+enum ResourceCardStyle: String, Codable, CaseIterable, Sendable {
+    case compact, structured
+    var cardHeight: Double { self == .compact ? 46 : 100 }
+    static let minimumWidth: Double = 112
+}
 enum PreviewLayout: String, Codable, CaseIterable, Sendable {
     case thumbnails, list, automatic
     func usesList(windowCount: Int) -> Bool { self == .list || (self == .automatic && windowCount > 4) }
@@ -33,6 +38,9 @@ struct AppGroupingPreference: Codable, Equatable, Sendable {
 struct WMacSettings: Codable, Equatable, Sendable {
     enum Theme: String, Codable, CaseIterable, Sendable { case system, light, dark }
     var resourceIndicators: ProcessResourceIndicators = .onDemand
+    var resourceCardStyle: ResourceCardStyle = .compact
+    var resourceCardSpace: Double { resourceIndicators == .alwaysVisible ? resourceCardStyle.cardHeight + 10 : 0 }
+    var effectivePanelHeight: Double { height + resourceCardSpace }
     var previewLayout: PreviewLayout = .thumbnails
     var taskbarGrouping: TaskbarGrouping = .byProcess
     var appGroupingPreferences: [AppGroupingPreference] = []
@@ -81,12 +89,13 @@ struct WMacSettings: Codable, Equatable, Sendable {
 
     init() {}
     enum CodingKeys: String, CodingKey {
-        case resourceIndicators, previewLayout, taskbarGrouping, appGroupingPreferences, buttonStyle, maximumButtonWidth, allDisplays, height, magnification, opacity, theme, middleClick, dockGuidanceSeen, hideSystemDock, hoverPreviews, showWindowThumbnails, appPreviewPreferences, windowArrangementShortcuts, reserveTaskbarSpace
+        case resourceIndicators, resourceCardStyle, previewLayout, taskbarGrouping, appGroupingPreferences, buttonStyle, maximumButtonWidth, allDisplays, height, magnification, opacity, theme, middleClick, dockGuidanceSeen, hideSystemDock, hoverPreviews, showWindowThumbnails, appPreviewPreferences, windowArrangementShortcuts, reserveTaskbarSpace
     }
     init(from decoder: Decoder) throws {
         self.init()
         let c = try decoder.container(keyedBy: CodingKeys.self)
         resourceIndicators = try c.decodeIfPresent(ProcessResourceIndicators.self, forKey: .resourceIndicators) ?? .onDemand
+        resourceCardStyle = try c.decodeIfPresent(ResourceCardStyle.self, forKey: .resourceCardStyle) ?? .compact
         previewLayout = try c.decodeIfPresent(PreviewLayout.self, forKey: .previewLayout) ?? .thumbnails
         taskbarGrouping = try c.decodeIfPresent(TaskbarGrouping.self, forKey: .taskbarGrouping) ?? .byProcess
         appGroupingPreferences = try c.decodeIfPresent([AppGroupingPreference].self, forKey: .appGroupingPreferences) ?? []

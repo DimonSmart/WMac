@@ -94,6 +94,9 @@ let readings = [
 let aggregate = ProcessResourceAggregate.calculate(ids: [one.id, one.id, two.id], readings: readings)
 check(aggregate.cpuPercent == 175 && aggregate.rssBytes == 500 && aggregate.instanceCount == 2,
       "resource aggregation deduplicates processes represented by several windows")
+check(aggregate.cpuFraction(logicalCores: 8) == 0.21875, "CPU card uses all logical cores")
+check(aggregate.cpuFraction(logicalCores: 1) == 1, "CPU card clamps normalized utilization")
+check(aggregate.memoryFraction(physicalMemory: 0) == nil, "missing RAM capacity is unknown")
 let partialResources = ProcessResourceAggregate.calculate(ids: [one.id, three.id], readings: readings)
 check(partialResources.cpuPercent == nil && partialResources.rssBytes == nil, "unknown samples are not silently counted as zero")
 let sourceArea = CGRect(x: 0, y: 0, width: 1200, height: 800)

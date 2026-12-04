@@ -42,12 +42,15 @@ import AppKit
     private weak var hovered: ProcessButton?
     private var suspended = false
     private var menuDepth = 0
-    private var panelHeight: CGFloat { CGFloat(runtime.settings.value.height) }
-    private var baseSize: CGFloat { CGFloat(DockMagnificationLayout.baseSize(panelHeight: Double(panelHeight))) }
+    private var panelHeight: CGFloat { CGFloat(runtime.settings.value.effectivePanelHeight) }
+    private var baseHeight: CGFloat { CGFloat(runtime.settings.value.height) }
+    private var cardSpace: CGFloat { CGFloat(runtime.settings.value.resourceCardSpace) }
+    private var baseSize: CGFloat { CGFloat(DockMagnificationLayout.baseSize(panelHeight: Double(baseHeight))) }
     private var enabled: Bool { runtime.settings.value.magnificationEnabled }
     private var textButtons: Bool { runtime.settings.value.buttonStyle != .iconsOnly }
     private var itemWidth: CGFloat {
-        textButtons ? CGFloat(runtime.settings.value.maximumButtonWidth) : max(36, baseSize + 4)
+        let normal = textButtons ? CGFloat(runtime.settings.value.maximumButtonWidth) : max(36, baseSize + 4)
+        return cardSpace > 0 ? max(normal, CGFloat(ResourceCardStyle.minimumWidth)) : normal
     }
     private var barRect: NSRect { NSRect(x: 0, y: 0, width: bounds.width, height: panelHeight) }
 
@@ -236,7 +239,7 @@ import AppKit
         backdrop.frame = barRect
         applicationItemPitch = max(44, itemWidth + 4)
         let width = CGFloat(orderedIDs.count) * applicationItemPitch
-        let regions = PanelRegions(width: bounds.width, contentWidth: width, height: panelHeight)
+        let regions = PanelRegions(width: bounds.width, contentWidth: width, height: panelHeight, baseHeight: baseHeight)
         launcherTile.frame = regions.launcher
         utilitiesTile.frame = regions.utilities
         for tile in [launcherTile, utilitiesTile] { tile.layer?.cornerRadius = tile.bounds.height / 4 }
@@ -265,11 +268,15 @@ import AppKit
     }
     private func updateGeometry() {
         guard menuDepth == 0 else { return }
-        let targetHeight = max(36, panelHeight - 8)
+        let baseTargetHeight = max(36, baseHeight - 8)
+        let targetHeight = baseTargetHeight + cardSpace
         let buttonY = max(0, (panelHeight - 4 - targetHeight) / 2) + (enabled ? scroll.frame.minY : 0)
-        let iconBottom = buttonY + (targetHeight - baseSize) / 2
+        let iconOffset = cardSpace + (baseTargetHeight - baseSize) / 2
+        let iconBottom = buttonY + iconOffset
+        // Magnify the whole cell so wide cards never collide with adjacent icons.
+        let cellSize = itemWidth - 4
         let rawWidth = CGFloat(orderedIDs.count) * applicationItemPitch
-        let regions = PanelRegions(width: bounds.width, contentWidth: rawWidth, height: panelHeight)
+        let regions = PanelRegions(width: bounds.width, contentWidth: rawWidth, height: panelHeight, baseHeight: baseHeight)
         let padding: CGFloat = enabled && regions.overflow ? min(96, scroll.frame.width / 4) : 0
         let offset = scroll.contentView.bounds.minX
         let buttonWidth = itemWidth
@@ -280,27 +287,28 @@ import AppKit
             if !enabled {
                 button.isHidden = false
                 button.frame = NSRect(x: x, y: buttonY, width: buttonWidth, height: targetHeight)
-                button.setGeometry(iconSize: baseSize, bottom: (targetHeight - baseSize) / 2)
+                button.setGeometry(iconSize: baseSize, bottom: iconOffset)
             } else {
-                let left = scroll.frame.minX + x - offset + (buttonWidth - baseSize) / 2
+                let left = scroll.frame.minX + x - offset + (buttonWidth - cellSize) / 2
                 // Whole base icons only: no clip view may cut off enlarged images.
                 let corridorLeft = regions.overflow ? scroll.frame.minX + padding / 2 : regions.appCorridor.lowerBound
                 let corridorRight = regions.overflow ? scroll.frame.maxX - padding / 2 : regions.appCorridor.upperBound
-                button.isHidden = left < corridorLeft || left + baseSize > corridorRight
+                button.isHidden = left < corridorLeft || left + cellSize > corridorRight
                 if !button.isHidden { visible.append((button, left)) }
             }
         }
         guard enabled else { return }
         let corridor = regions.appCorridor
-        let geometry = DockMagnificationLayout.calculate(origins: visible.map { $0.1 }, baseSize: baseSize,
-            maximumSize: CGFloat(runtime.settings.value.maximumIconSize), pitch: applicationItemPitch,
+        let geometry = DockMagnificationLayout.calculate(origins: visible.map { $0.1 }, baseSize: cellSize,
+            maximumSize: cellSize + CGFloat(runtime.settings.value.maximumIconSize) - baseSize, pitch: applicationItemPitch,
             pointer: suspended ? nil : pointerX, strength: strength, corridor: corridor)
         for ((button, _), item) in zip(visible, geometry) {
             // Base target is at least 36pt; expanded target follows actual pixels.
             let width = max(36, item.size + 4)
+            let iconSize = baseSize + item.size - cellSize
             button.frame = NSRect(x: item.x - (width - item.size) / 2, y: buttonY,
-                                  width: width, height: max(targetHeight, iconBottom - buttonY + item.size + 2))
-            button.setGeometry(iconSize: item.size, bottom: iconBottom - buttonY)
+                                  width: width, height: max(targetHeight, iconBottom - buttonY + iconSize + 2))
+            button.setGeometry(iconSize: iconSize, bottom: iconBottom - buttonY)
         }
         updateClickThrough()
     }
@@ -439,33 +447,24 @@ private let buttonDragType = NSPasteboard.PasteboardType("app.wmac.button")
             let font = NSFont.systemFont(ofSize: 12, weight: .medium)
             let lineHeight = ceil(font.ascender - font.descender + font.leading)
             let left = iconX + displayedIconSize + 6
-            (displayTitle as NSString).draw(in: NSRect(x: left, y: (bounds.height - lineHeight) / 2,
+            (displayTitle as NSString).draw(in: NSRect(x: left, y: isFlipped ? bounds.height - iconBottom - (displayedIconSize + lineHeight) / 2 : iconBottom + (displayedIconSize - lineHeight) / 2,
                 width: max(0, bounds.width - left - 6), height: lineHeight),
                 withAttributes: [.font: font, .foregroundColor: NSColor.labelColor, .paragraphStyle: paragraph])
         }
         if let summary = resourceSummary {
-            let width = min(20, max(8, displayedIconSize * 0.46))
-            let x = iconX + 1
-            let y = isFlipped ? 2 : bounds.maxY - 5
-            func bar(_ value: Double?, at y: CGFloat, color: NSColor) {
-                let track = NSRect(x: x, y: y, width: width, height: 3)
-                NSColor.controlBackgroundColor.withAlphaComponent(0.9).setFill()
-                NSBezierPath(roundedRect: track, xRadius: 1.5, yRadius: 1.5).fill()
-                guard let value else { return }
-                let fraction = CGFloat(min(1, max(0, value)))
-                let fill = value > 0 ? min(width, max(1.5, width * fraction)) : 0
-                color.setFill()
-                NSBezierPath(roundedRect: NSRect(x: x, y: y, width: fill, height: 3), xRadius: 1.5, yRadius: 1.5).fill()
-            }
-            bar(summary.cpuPercent.map { $0 / 100 }, at: y, color: .systemBlue)
-            bar(summary.rssBytes.map { Double($0) / max(1, Double(ProcessInfo.processInfo.physicalMemory)) },
-                at: y + (isFlipped ? 4 : -4), color: .systemPurple)
+            let style = runtime.settings.value.resourceCardStyle
+            let height = CGFloat(style.cardHeight)
+            let width = min(bounds.width - 4, CGFloat(ResourceCardStyle.minimumWidth))
+            let rect = NSRect(x: (bounds.width - width) / 2,
+                              y: isFlipped ? bounds.height - height - 7 : 7,
+                              width: width, height: height)
+            ResourceCardRenderer.draw(summary, style: style, in: rect, flipped: isFlipped)
         }
         if memberCount > 1 {
             let count = String(memberCount)
             let attributes: [NSAttributedString.Key: Any] = [.font: NSFont.monospacedDigitSystemFont(ofSize: 10, weight: .semibold), .foregroundColor: NSColor.white]
             let size = (count as NSString).size(withAttributes: attributes)
-            let badge = NSRect(x: iconX + displayedIconSize - max(14, size.width + 6), y: bounds.maxY - 16,
+            let badge = NSRect(x: iconX + displayedIconSize - max(14, size.width + 6), y: isFlipped ? bounds.height - iconBottom - displayedIconSize : iconBottom + displayedIconSize - 14,
                                width: max(14, size.width + 6), height: 14)
             NSColor.systemBlue.setFill()
             NSBezierPath(roundedRect: badge, xRadius: 5, yRadius: 5).fill()
@@ -529,4 +528,58 @@ private let buttonDragType = NSPasteboard.PasteboardType("app.wmac.button")
         return capture.map { runtime.contextMenu($0) }
     }
     override func rightMouseDown(with event: NSEvent) { bar?.beginMenu(); defer { bar?.endMenu() }; if let menu = menu(for: event) { NSMenu.popUpContextMenu(menu, with: event, for: self) } }
+}
+
+// Both card styles share metric formatting, scale, and drawing.
+@MainActor enum ResourceCardRenderer {
+    static func draw(_ summary: ProcessResourceAggregate, style: ResourceCardStyle, in rect: NSRect, flipped: Bool) {
+        guard rect.width >= 70 else { return }
+        let path = NSBezierPath(roundedRect: rect, xRadius: 7, yRadius: 7)
+        NSColor.controlBackgroundColor.withAlphaComponent(0.65).setFill(); path.fill()
+        NSColor.labelColor.withAlphaComponent(0.20).setStroke(); path.lineWidth = 0.6; path.stroke()
+        let cores = ProcessInfo.processInfo.activeProcessorCount
+        let physical = ProcessInfo.processInfo.physicalMemory
+        let cpu = summary.cpuFraction(logicalCores: cores)
+        let memory = summary.memoryFraction(physicalMemory: physical)
+        let memoryText = summary.rssBytes.map { ByteCountFormatter.string(fromByteCount: Int64(clamping: $0), countStyle: .memory) } ?? "—"
+        func area(_ x: CGFloat, _ top: CGFloat, _ width: CGFloat, _ height: CGFloat) -> NSRect {
+            NSRect(x: rect.minX + x, y: flipped ? rect.minY + top : rect.maxY - top - height,
+                   width: width, height: height)
+        }
+        func line(_ label: String, _ value: String, top: CGFloat, primary: Bool = false) {
+            let size: CGFloat = primary ? 10 : 9
+            let font = NSFont.systemFont(ofSize: size, weight: primary ? .medium : .regular)
+            let numberFont = NSFont.monospacedDigitSystemFont(ofSize: size, weight: primary ? .semibold : .regular)
+            let attrs: [NSAttributedString.Key: Any] = [.font: numberFont, .foregroundColor: NSColor.labelColor]
+            let valueWidth = min(rect.width - 12, ceil((value as NSString).size(withAttributes: attrs).width))
+            let paragraph = NSMutableParagraphStyle(); paragraph.lineBreakMode = .byTruncatingTail
+            (label as NSString).draw(in: area(6, top, max(0, rect.width - valueWidth - 15), 13),
+                withAttributes: [.font: font, .foregroundColor: NSColor.secondaryLabelColor, .paragraphStyle: paragraph])
+            (value as NSString).draw(in: area(rect.width - valueWidth - 6, top, valueWidth, 13), withAttributes: attrs)
+        }
+        func bar(_ fraction: Double?, top: CGFloat, color: NSColor) {
+            guard let fraction else { return }
+            let width = rect.width - 12
+            NSColor.labelColor.withAlphaComponent(0.14).setFill()
+            NSBezierPath(roundedRect: area(6, top, width, 4), xRadius: 2, yRadius: 2).fill()
+            let filled = width * CGFloat(fraction)
+            guard filled > 0 else { return }
+            color.setFill()
+            NSBezierPath(roundedRect: area(6, top, filled, 4), xRadius: min(2, filled / 2), yRadius: 2).fill()
+        }
+        line("CPU", cpu.map { String(format: "%.1f%%", $0 * 100) } ?? "—", top: 3, primary: true)
+        bar(cpu, top: 16, color: .systemBlue)
+        let ramTop: CGFloat = style == .compact ? 24 : 53
+        if style == .structured {
+            line(tr("Cores", "Ядра"), summary.cpuPercent.map { String(format: "%.1f/%d", $0 / 100, cores) } ?? "—", top: 23)
+            line(tr("Threads", "Потоки"), summary.threadCount.map { String($0) } ?? "—", top: 35)
+            NSColor.separatorColor.setFill(); NSBezierPath(rect: area(6, 49, rect.width - 12, 1)).fill()
+        }
+        line("RAM", memoryText, top: ramTop, primary: true)
+        bar(memory, top: ramTop + 13, color: .systemPurple)
+        if style == .structured {
+            line("RSS", memoryText, top: 73)
+            line(tr("RAM share", "Доля ОЗУ"), summary.rssBytes.flatMap { physical > 0 ? String(format: "%.1f%%", Double($0) / Double(physical) * 100) : nil } ?? "—", top: 85)
+        }
+    }
 }

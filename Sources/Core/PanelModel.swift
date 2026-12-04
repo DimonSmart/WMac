@@ -79,14 +79,15 @@ struct PanelRegions {
     let symbolSize: CGFloat
     let clockFontSize: CGFloat
 
-    init(width: CGFloat, contentWidth: CGFloat, height: CGFloat = 52) {
-        let base = CGFloat(DockMagnificationLayout.baseSize(panelHeight: Double(height)))
+    init(width: CGFloat, contentWidth: CGFloat, height: CGFloat = 52, baseHeight: CGFloat? = nil) {
+        let controlHeight = baseHeight ?? height
+        let base = CGFloat(DockMagnificationLayout.baseSize(panelHeight: Double(controlHeight)))
         let size = max(36, base)
         let y = (height - size) / 2
         let arrowSize: CGFloat = 36
         let arrowY = (height - arrowSize) / 2
         symbolSize = (base * 0.75).rounded()
-        clockFontSize = max(10, (height * 11 / 52).rounded())
+        clockFontSize = max(10, (controlHeight * 11 / 52).rounded())
         let clockWidth = max(100, (clockFontSize * 9.5).rounded(.up))
         controls = CGRect(x: max(0, width - 8 - size), y: y, width: size, height: size)
         clock = CGRect(x: max(0, controls.minX - 4 - clockWidth), y: y, width: clockWidth, height: size)

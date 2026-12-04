@@ -115,6 +115,8 @@ struct ProcessResourceSample: Sendable {
     let uptime: TimeInterval
     let status: ProcessResourceStatus
 
+    var threadCount: Int? = nil
+
     func cpuPercent(since previous: Self?) -> Double? {
         guard let previous else { return nil }
         let elapsed = timestamp - previous.timestamp
@@ -129,12 +131,25 @@ struct ProcessResourceReading: Equatable, Sendable {
     let rssBytes: UInt64?
     let uptime: TimeInterval?
     let status: ProcessResourceStatus
+    var threadCount: Int? = nil
     static let unavailable = Self(cpuPercent: nil, rssBytes: nil, uptime: nil, status: .unavailable)
 }
 struct ProcessResourceAggregate: Equatable, Sendable {
     let cpuPercent: Double?
     let rssBytes: UInt64?
     let instanceCount: Int
+
+    var threadCount: Int? = nil
+
+    func cpuFraction(logicalCores: Int) -> Double? {
+        cpuPercent.map { min(1, max(0, $0 / (100 * Double(max(1, logicalCores))))) }
+    }
+
+    func memoryFraction(physicalMemory: UInt64) -> Double? {
+        guard physicalMemory > 0 else { return nil }
+        let unit = 100.0 * 1024 * 1024
+        return rssBytes.map { min(1, log1p(Double($0) / unit) / log1p(Double(physicalMemory) / unit)) }
+    }
 
     static func calculate(ids: [InstanceID], readings: [InstanceID: ProcessResourceReading]) -> Self {
         let unique = Set(ids)
@@ -149,7 +164,9 @@ struct ProcessResourceAggregate: Equatable, Sendable {
                 rss = overflow ? nil : sum
             }
         }
-        return Self(cpuPercent: cpuTotal, rssBytes: rss, instanceCount: unique.count)
+        let threads = values.compactMap(\.threadCount)
+        return Self(cpuPercent: cpuTotal, rssBytes: rss, instanceCount: unique.count,
+                    threadCount: !unique.isEmpty && threads.count == unique.count ? threads.reduce(0, +) : nil)
     }
 }
 
@@ -177,7 +194,7 @@ actor ProcessResourceSampler {
                 previous[id] = nil; results[id] = .unavailable; continue
             }
             results[id] = ProcessResourceReading(cpuPercent: value.cpuPercent(since: previous[id]),
-                rssBytes: value.rssBytes, uptime: value.uptime, status: value.status)
+                rssBytes: value.rssBytes, uptime: value.uptime, status: value.status, threadCount: value.threadCount)
             previous[id] = value
         }
         return results
@@ -194,6 +211,6 @@ actor ProcessResourceSampler {
         return ProcessResourceSample(timestamp: ProcessInfo.processInfo.systemUptime,
             cpuSeconds: cpuSeconds, rssBytes: info.pti_resident_size,
             uptime: max(0, Date().timeIntervalSince(id.startDate)),
-            status: current.isFinishedLaunching ? .running : .launching)
+            status: current.isFinishedLaunching ? .running : .launching, threadCount: Int(info.pti_threadnum))
     }
 }
