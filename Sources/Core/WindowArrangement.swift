@@ -128,3 +128,24 @@ struct WindowReservationDisplay: Equatable {
     let appKitAvailable: CGRect
 
 }
+
+// Coordinates have a top-left origin, like the AX arrangement geometry.
+// The visible cross is only a hairline; hit targets are wider.
+enum ScreenPositionSelector {
+    static func arrangement(at point: CGPoint, in bounds: CGRect) -> WindowArrangement? {
+        guard bounds.width.isFinite, bounds.height.isFinite, bounds.width > 0, bounds.height > 0,
+              point.x.isFinite, point.y.isFinite, bounds.contains(point) else { return nil }
+        let dx = point.x - bounds.midX, dy = point.y - bounds.midY
+        let radius = min(20, min(bounds.width, bounds.height) * 0.26)
+        let halfBand = min(8, radius * 0.45)
+        if hypot(dx, dy) <= radius { return .maximize }
+        if abs(dy) <= halfBand { return dx < 0 ? .left : .right }
+        if abs(dx) <= halfBand { return dy < 0 ? .top : .bottom }
+        if dy < 0 { return dx < 0 ? .topLeft : .topRight }
+        return dx < 0 ? .bottomLeft : .bottomRight
+    }
+
+    static func centerRadius(in bounds: CGRect) -> CGFloat {
+        min(20, min(bounds.width, bounds.height) * 0.26)
+    }
+}

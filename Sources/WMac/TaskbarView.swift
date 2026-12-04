@@ -44,13 +44,12 @@ import AppKit
     private var menuDepth = 0
     private var panelHeight: CGFloat { CGFloat(runtime.settings.value.effectivePanelHeight) }
     private var baseHeight: CGFloat { CGFloat(runtime.settings.value.height) }
-    private var cardSpace: CGFloat { CGFloat(runtime.settings.value.resourceCardSpace) }
     private var baseSize: CGFloat { CGFloat(DockMagnificationLayout.baseSize(panelHeight: Double(baseHeight))) }
     private var enabled: Bool { runtime.settings.value.magnificationEnabled }
     private var textButtons: Bool { runtime.settings.value.buttonStyle != .iconsOnly }
     private var itemWidth: CGFloat {
         let normal = textButtons ? CGFloat(runtime.settings.value.maximumButtonWidth) : max(36, baseSize + 4)
-        return cardSpace > 0 ? max(normal, CGFloat(ResourceCardStyle.minimumWidth)) : normal
+        return normal
     }
     private var barRect: NSRect { NSRect(x: 0, y: 0, width: bounds.width, height: panelHeight) }
 
@@ -269,12 +268,11 @@ import AppKit
     private func updateGeometry() {
         guard menuDepth == 0 else { return }
         let baseTargetHeight = max(36, baseHeight - 8)
-        let targetHeight = baseTargetHeight + cardSpace
+        let targetHeight = baseTargetHeight
         let buttonY = max(0, (panelHeight - 4 - targetHeight) / 2) + (enabled ? scroll.frame.minY : 0)
-        let iconOffset = cardSpace + (baseTargetHeight - baseSize) / 2
+        let iconOffset = (baseTargetHeight - baseSize) / 2
         let iconBottom = buttonY + iconOffset
-        // Magnify the whole cell so wide cards never collide with adjacent icons.
-        let cellSize = cardSpace > 0 ? itemWidth - 4 : baseSize
+        let cellSize = baseSize
         let rawWidth = CGFloat(orderedIDs.count) * applicationItemPitch
         let regions = PanelRegions(width: bounds.width, contentWidth: rawWidth, height: panelHeight, baseHeight: baseHeight)
         let padding: CGFloat = enabled && regions.overflow ? min(96, scroll.frame.width / 4) : 0
@@ -450,15 +448,6 @@ private let buttonDragType = NSPasteboard.PasteboardType("app.wmac.button")
             (displayTitle as NSString).draw(in: NSRect(x: left, y: isFlipped ? bounds.height - iconBottom - (displayedIconSize + lineHeight) / 2 : iconBottom + (displayedIconSize - lineHeight) / 2,
                 width: max(0, bounds.width - left - 6), height: lineHeight),
                 withAttributes: [.font: font, .foregroundColor: NSColor.labelColor, .paragraphStyle: paragraph])
-        }
-        if let summary = resourceSummary {
-            let style = runtime.settings.value.resourceCardStyle
-            let height = CGFloat(style.cardHeight)
-            let width = min(bounds.width - 4, CGFloat(ResourceCardStyle.minimumWidth))
-            let rect = NSRect(x: (bounds.width - width) / 2,
-                              y: isFlipped ? bounds.height - height - 7 : 7,
-                              width: width, height: height)
-            ResourceCardRenderer.draw(summary, style: style, in: rect, flipped: isFlipped)
         }
         if memberCount > 1 {
             let count = String(memberCount)

@@ -157,10 +157,10 @@ import ServiceManagement
         appearance.addArrangedSubview(text(tr("Panel height: \(Int(value.height)) pt", "Высота панели: \(Int(value.height)) пт")))
         let height = LiveSettingsSlider(value: value.height, minValue: 40, maxValue: 64, target: self, action: #selector(heightChanged(_:)))
         height.identifier = NSUserInterfaceItemIdentifier("height"); height.isContinuous = true; height.numberOfTickMarks = 25; height.allowsTickMarkValuesOnly = true; height.setAccessibilityLabel(tr("Panel height", "Высота панели")); height.widthAnchor.constraint(equalToConstant: 380).isActive = true; appearance.addArrangedSubview(height)
-        appearance.addArrangedSubview(text(tr("Process Resource Indicators", "Индикаторы ресурсов процессов")))
+        appearance.addArrangedSubview(text(tr("Process Resource Monitoring", "Мониторинг ресурсов процессов")))
         let resourceMode = NSPopUpButton()
         resourceMode.identifier = NSUserInterfaceItemIdentifier("resourceIndicators")
-        resourceMode.addItems(withTitles: [tr("Disabled", "Отключено"), tr("On demand", "По запросу"), tr("Always visible", "Всегда видны")])
+        resourceMode.addItems(withTitles: [tr("Disabled", "Отключено"), tr("On demand", "По запросу"), tr("On hover (live)", "При наведении (в реальном времени)")])
         resourceMode.selectItem(at: ProcessResourceIndicators.allCases.firstIndex(of: value.resourceIndicators) ?? 1)
         resourceMode.target = self; resourceMode.action = #selector(resourceIndicatorsChanged(_:))
         resourceMode.isEnabled = runtime.settings.ready
@@ -175,28 +175,17 @@ import ServiceManagement
             choice.tag = index; choice.identifier = NSUserInterfaceItemIdentifier("resourceCardStyle-\(cardStyle.rawValue)")
             choice.state = value.resourceCardStyle == cardStyle ? .on : .off
             choice.isEnabled = runtime.settings.ready
-            let preview: NSView
-            let name = cardStyle == .compact ? "ResourceCardCompact" : "ResourceCardStructured"
-            if let url = Bundle.main.url(forResource: name, withExtension: "jpg"),
-               let image = NSImage(contentsOf: url) {
-                let imageButton = NSButton(image: image, target: self, action: #selector(resourceCardStyleChanged(_:)))
-                imageButton.tag = index; imageButton.isBordered = false
-                imageButton.imageScaling = .scaleProportionallyUpOrDown
-                imageButton.isEnabled = runtime.settings.ready
-                imageButton.setAccessibilityLabel(title)
-                preview = imageButton
-            } else {
-                preview = ResourceCardStylePreview(style: cardStyle)
-            }
+            let preview = ResourceCardStylePreview(style: cardStyle)
+            preview.onChoose = { [weak self] in self?.runtime.settings.edit { $0.resourceCardStyle = cardStyle } }
             preview.widthAnchor.constraint(equalToConstant: 136).isActive = true
             preview.heightAnchor.constraint(equalToConstant: 158).isActive = true
             column.addArrangedSubview(preview); column.addArrangedSubview(choice)
             styles.addArrangedSubview(column)
         }
         appearance.addArrangedSubview(styles)
-        appearance.addArrangedSubview(text(tr("Concept previews; available metrics are shown in the live cards.", "Эскизы оформления; в карточках показываются доступные метрики.")))
-        appearance.addArrangedSubview(text(tr("Cards appear in Always visible mode. CPU is a share of all logical cores; RAM is RSS with a logarithmic bar. Exact process data is in the process menu.",
-            "Карточки видны в режиме «Всегда видны». CPU — доля всех логических ядер; RAM — RSS с логарифмической шкалой. Точные данные в меню процесса.")))
+        appearance.addArrangedSubview(text(tr("Example hover cards; live values reflect the selected process.", "Примеры всплывающих карточек; реальные значения соответствуют выбранному процессу.")))
+        appearance.addArrangedSubview(text(tr("Cards appear on hover in live mode. CPU is a share of all logical cores; RAM is RSS with a logarithmic bar. Exact process data is in the process menu.",
+            "Карточки появляются при наведении в режиме мониторинга в реальном времени. CPU — доля всех логических ядер; RAM — RSS с логарифмической шкалой. Точные данные в меню процесса.")))
         let base = DockMagnificationLayout.baseSize(panelHeight: value.height)
         let magnificationLabel = value.magnification == 0 ? tr("Off", "Выкл.") : "\(Int(value.maximumIconSize)) pt"
         appearance.addArrangedSubview(text(tr("Magnification: \(magnificationLabel)", "Увеличение: \(magnificationLabel)")))
@@ -393,6 +382,8 @@ import ServiceManagement
 // Static examples do not start a resource sampling cycle.
 @MainActor private final class ResourceCardStylePreview: NSView {
     let style: ResourceCardStyle
+    var onChoose: (() -> Void)?
+    override func mouseUp(with event: NSEvent) { if bounds.contains(convert(event.locationInWindow, from: nil)) { onChoose?() } }
     init(style: ResourceCardStyle) {
         self.style = style
         super.init(frame: .zero)
@@ -405,9 +396,9 @@ import ServiceManagement
         NSColor.controlBackgroundColor.setFill(); path.fill()
         NSColor.separatorColor.setStroke(); path.stroke()
         let h = CGFloat(style.cardHeight)
-        NSImage(systemSymbolName: "terminal.fill", accessibilityDescription: nil)?.draw(in: NSRect(x: bounds.midX - 18, y: h + 13, width: 36, height: 36))
+        NSImage(systemSymbolName: "terminal.fill", accessibilityDescription: nil)?.draw(in: NSRect(x: bounds.midX - 12, y: 7, width: 24, height: 24))
         ResourceCardRenderer.draw(.init(cpuPercent: Double(ProcessInfo.processInfo.activeProcessorCount) * 38,
             rssBytes: 2_061_584_302, instanceCount: 1, threadCount: 42),
-            style: style, in: NSRect(x: bounds.midX - 56, y: 7, width: 112, height: h), flipped: false)
+            style: style, in: NSRect(x: bounds.midX - 56, y: 42, width: 112, height: h), flipped: false)
     }
 }

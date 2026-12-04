@@ -22,7 +22,14 @@ import Foundation
     value.dockGuidanceSeen = true; value.hideSystemDock = true; value.reserveTaskbarSpace = true
     value.hoverPreviews = .always; value.showWindowThumbnails = false; value.setHoverOverride(.disabled, for: b)
     value.resourceIndicators = .alwaysVisible; value.resourceCardStyle = .structured
-    check(value.effectivePanelHeight == value.height + 110, "structured cards reserve their own area")
+    check(value.effectivePanelHeight == value.height, "resource cards never reserve Dock space")
+    check(value.showsHoverResources && value.shouldOpenHoverCard(0, app: b), "live resources can open a card independently of window preview")
+    for mode in ProcessResourceIndicators.allCases {
+        for style in ResourceCardStyle.allCases {
+            var copy = value; copy.resourceIndicators = mode; copy.resourceCardStyle = style
+            check(copy.effectivePanelHeight == copy.height, "monitoring preserves Dock height in every mode/style")
+        }
+    }
     value.previewLayout = .list
     check(PreviewLayout.automatic.usesList(windowCount: 5) && !PreviewLayout.automatic.usesList(windowCount: 4), "automatic preview selects compact list for many windows")
     value.taskbarGrouping = .byApplication; value.setGroupingOverride(.byWindow, for: a)

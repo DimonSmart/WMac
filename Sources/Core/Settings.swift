@@ -39,8 +39,11 @@ struct WMacSettings: Codable, Equatable, Sendable {
     enum Theme: String, Codable, CaseIterable, Sendable { case system, light, dark }
     var resourceIndicators: ProcessResourceIndicators = .onDemand
     var resourceCardStyle: ResourceCardStyle = .compact
-    var resourceCardSpace: Double { resourceIndicators == .alwaysVisible ? resourceCardStyle.cardHeight + 10 : 0 }
-    var effectivePanelHeight: Double { height + resourceCardSpace }
+    var effectivePanelHeight: Double { height }
+    var showsHoverResources: Bool { resourceIndicators == .alwaysVisible }
+    func shouldOpenHoverCard(_ windowCount: Int, app: AppDefinition?) -> Bool {
+        showsHoverResources || shouldPreview(windowCount, app: app)
+    }
     var previewLayout: PreviewLayout = .thumbnails
     var taskbarGrouping: TaskbarGrouping = .byProcess
     var appGroupingPreferences: [AppGroupingPreference] = []
