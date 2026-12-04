@@ -16,7 +16,7 @@ extension WindowReservationDisplay {
             guard let id = (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value,
                   settings.allDisplays || id == CGMainDisplayID() else { return nil }
             let visible = screen.visibleFrame
-            let panelTop = screen.frame.minY + 8 + CGFloat(settings.height)
+            let panelTop = screen.frame.minY + 8 + CGFloat(settings.effectivePanelHeight)
             let reservedBottom = max(visible.minY, panelTop + 4)
             guard reservedBottom < visible.maxY else { return nil }
             let available = CGRect(x: visible.minX, y: reservedBottom,

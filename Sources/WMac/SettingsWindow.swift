@@ -165,8 +165,38 @@ import ServiceManagement
         resourceMode.target = self; resourceMode.action = #selector(resourceIndicatorsChanged(_:))
         resourceMode.isEnabled = runtime.settings.ready
         appearance.addArrangedSubview(resourceMode)
-        appearance.addArrangedSubview(text(tr("Blue: CPU (one core = 100%). Purple: RSS relative to system RAM. Details in the process menu.",
-            "Синий: CPU (одно ядро = 100%). Фиолетовый: RSS относительно ОЗУ. Подробности в меню процесса.")))
+        appearance.addArrangedSubview(text(tr("Resource Card Style", "Стиль карточек ресурсов")))
+        let styles = NSStackView()
+        styles.orientation = .horizontal; styles.spacing = 12; styles.alignment = .top
+        for (index, cardStyle) in ResourceCardStyle.allCases.enumerated() {
+            let column = NSStackView(); column.orientation = .vertical; column.alignment = .centerX; column.spacing = 5
+            let title = cardStyle == .compact ? tr("Compact", "Компактный") : tr("Structured", "Подробный")
+            let choice = NSButton(radioButtonWithTitle: title, target: self, action: #selector(resourceCardStyleChanged(_:)))
+            choice.tag = index; choice.identifier = NSUserInterfaceItemIdentifier("resourceCardStyle-\(cardStyle.rawValue)")
+            choice.state = value.resourceCardStyle == cardStyle ? .on : .off
+            choice.isEnabled = runtime.settings.ready
+            let preview: NSView
+            let name = cardStyle == .compact ? "ResourceCardCompact" : "ResourceCardStructured"
+            if let url = Bundle.main.url(forResource: name, withExtension: "jpg"),
+               let image = NSImage(contentsOf: url) {
+                let imageButton = NSButton(image: image, target: self, action: #selector(resourceCardStyleChanged(_:)))
+                imageButton.tag = index; imageButton.isBordered = false
+                imageButton.imageScaling = .scaleProportionallyUpOrDown
+                imageButton.isEnabled = runtime.settings.ready
+                imageButton.setAccessibilityLabel(title)
+                preview = imageButton
+            } else {
+                preview = ResourceCardStylePreview(style: cardStyle)
+            }
+            preview.widthAnchor.constraint(equalToConstant: 136).isActive = true
+            preview.heightAnchor.constraint(equalToConstant: 158).isActive = true
+            column.addArrangedSubview(preview); column.addArrangedSubview(choice)
+            styles.addArrangedSubview(column)
+        }
+        appearance.addArrangedSubview(styles)
+        appearance.addArrangedSubview(text(tr("Concept previews; available metrics are shown in the live cards.", "Эскизы оформления; в карточках показываются доступные метрики.")))
+        appearance.addArrangedSubview(text(tr("Cards appear in Always visible mode. CPU is a share of all logical cores; RAM is RSS with a logarithmic bar. Exact process data is in the process menu.",
+            "Карточки видны в режиме «Всегда видны». CPU — доля всех логических ядер; RAM — RSS с логарифмической шкалой. Точные данные в меню процесса.")))
         let base = DockMagnificationLayout.baseSize(panelHeight: value.height)
         let magnificationLabel = value.magnification == 0 ? tr("Off", "Выкл.") : "\(Int(value.maximumIconSize)) pt"
         appearance.addArrangedSubview(text(tr("Magnification: \(magnificationLabel)", "Увеличение: \(magnificationLabel)")))
@@ -290,6 +320,11 @@ import ServiceManagement
             if let root = tabs.selectedTabViewItem?.view, let next = matching(root) { window?.makeFirstResponder(next) }
         }
     }
+    @objc private func resourceCardStyleChanged(_ sender: NSButton) {
+        guard ResourceCardStyle.allCases.indices.contains(sender.tag) else { return }
+        let style = ResourceCardStyle.allCases[sender.tag]
+        runtime.settings.edit { $0.resourceCardStyle = style }
+    }
     @objc private func resourceIndicatorsChanged(_ sender: NSPopUpButton) {
         guard ProcessResourceIndicators.allCases.indices.contains(sender.indexOfSelectedItem) else { return }
         let mode = ProcessResourceIndicators.allCases[sender.indexOfSelectedItem]
@@ -351,5 +386,28 @@ import ServiceManagement
             if recovery { runtime.settings.recover() }
             else { runtime.settings.edit { $0 = WMacSettings(); $0.dockGuidanceSeen = true } }
         }
+    }
+}
+
+
+// Static examples do not start a resource sampling cycle.
+@MainActor private final class ResourceCardStylePreview: NSView {
+    let style: ResourceCardStyle
+    init(style: ResourceCardStyle) {
+        self.style = style
+        super.init(frame: .zero)
+        setAccessibilityElement(true)
+        setAccessibilityLabel(style == .compact ? tr("Compact resource card example", "Пример компактной карточки") : tr("Structured resource card example", "Пример подробной карточки"))
+    }
+    required init?(coder: NSCoder) { fatalError() }
+    override func draw(_ dirtyRect: NSRect) {
+        let path = NSBezierPath(roundedRect: bounds.insetBy(dx: 1, dy: 1), xRadius: 10, yRadius: 10)
+        NSColor.controlBackgroundColor.setFill(); path.fill()
+        NSColor.separatorColor.setStroke(); path.stroke()
+        let h = CGFloat(style.cardHeight)
+        NSImage(systemSymbolName: "terminal.fill", accessibilityDescription: nil)?.draw(in: NSRect(x: bounds.midX - 18, y: h + 13, width: 36, height: 36))
+        ResourceCardRenderer.draw(.init(cpuPercent: Double(ProcessInfo.processInfo.activeProcessorCount) * 38,
+            rssBytes: 2_061_584_302, instanceCount: 1, threadCount: 42),
+            style: style, in: NSRect(x: bounds.midX - 56, y: 7, width: 112, height: h), flipped: false)
     }
 }

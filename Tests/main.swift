@@ -88,14 +88,18 @@ check(newResource.cpuPercent(since: oldResource) == 150 && oldResource.cpuPercen
       "CPU is delta-based and can exceed one logical core")
 check(oldResource.cpuPercent(since: newResource) == nil, "invalid elapsed time and counter reset do not produce CPU data")
 let readings = [
-    one.id: ProcessResourceReading(cpuPercent: 150, rssBytes: 200, uptime: 12, status: .running),
-    two.id: ProcessResourceReading(cpuPercent: 25, rssBytes: 300, uptime: 12, status: .running)
+    one.id: ProcessResourceReading(cpuPercent: 150, rssBytes: 200, uptime: 12, status: .running, threadCount: 7),
+    two.id: ProcessResourceReading(cpuPercent: 25, rssBytes: 300, uptime: 12, status: .running, threadCount: 12)
 ]
 let aggregate = ProcessResourceAggregate.calculate(ids: [one.id, one.id, two.id], readings: readings)
 check(aggregate.cpuPercent == 175 && aggregate.rssBytes == 500 && aggregate.instanceCount == 2,
       "resource aggregation deduplicates processes represented by several windows")
+check(aggregate.threadCount == 19, "threads deduplicate processes represented by multiple windows")
+check(aggregate.cpuFraction(logicalCores: 8) == 0.21875, "CPU card uses all logical cores")
+check(aggregate.cpuFraction(logicalCores: 1) == 1, "CPU card clamps normalized utilization")
+check(aggregate.memoryFraction(physicalMemory: 0) == nil, "missing RAM capacity is unknown")
 let partialResources = ProcessResourceAggregate.calculate(ids: [one.id, three.id], readings: readings)
-check(partialResources.cpuPercent == nil && partialResources.rssBytes == nil, "unknown samples are not silently counted as zero")
+check(partialResources.cpuPercent == nil && partialResources.rssBytes == nil && partialResources.threadCount == nil, "unknown samples are not silently counted as zero")
 let sourceArea = CGRect(x: 0, y: 0, width: 1200, height: 800)
 let negativeArea = CGRect(x: -1000, y: 20, width: 1000, height: 700)
 let movedWindow = WindowArrangement.movedFrame(CGRect(x: 800, y: 400, width: 400, height: 400),
