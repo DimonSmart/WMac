@@ -82,6 +82,15 @@ presentation.apply([three, recycled], active: nil)
 check(presentation.instanceName(two.id) == nil && presentation.instanceName(recycled.id) == nil &&
       !presentation.renameInstance(two.id, to: "Stale"), "rename cannot leak across PID reuse")
 
+let sourceArea = CGRect(x: 0, y: 0, width: 1200, height: 800)
+let negativeArea = CGRect(x: -1000, y: 20, width: 1000, height: 700)
+let movedWindow = WindowArrangement.movedFrame(CGRect(x: 800, y: 400, width: 400, height: 400),
+                                                from: sourceArea, to: negativeArea)
+check(movedWindow == CGRect(x: -400, y: 320, width: 400, height: 400),
+      "move window preserves relative position and size on negative-coordinate display")
+check(WindowArrangement.movedFrame(CGRect(x: 0, y: 0, width: 1400, height: 900),
+                                   from: sourceArea, to: negativeArea) == negativeArea,
+      "move to smaller display clamps oversized windows")
 let groupingState = TaskbarCoordinator()
 groupingState.apply([one, two, elsewhere], active: two.id)
 let originalLayout = groupingState.savedLayout

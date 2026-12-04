@@ -55,6 +55,26 @@ enum WindowArrangement: UInt32, CaseIterable, Equatable, Sendable {
                       width: width, height: height)
     }
 
+    static func clampedFrame(_ current: CGRect, to workArea: CGRect) -> CGRect? {
+        guard valid(current), valid(workArea) else { return nil }
+        let width = min(current.width, workArea.width), height = min(current.height, workArea.height)
+        return CGRect(x: min(max(current.minX, workArea.minX), workArea.maxX - width),
+                      y: min(max(current.minY, workArea.minY), workArea.maxY - height),
+                      width: width, height: height)
+    }
+
+    /// Keep a window's relative position within the available travel range.
+    static func movedFrame(_ current: CGRect, from source: CGRect, to target: CGRect) -> CGRect? {
+        guard valid(current), valid(source), valid(target) else { return nil }
+        let width = min(current.width, target.width), height = min(current.height, target.height)
+        func fraction(_ offset: CGFloat, _ travel: CGFloat) -> CGFloat {
+            travel > 0 ? min(1, max(0, offset / travel)) : 0.5
+        }
+        let x = target.minX + fraction(current.minX - source.minX, source.width - current.width) * (target.width - width)
+        let y = target.minY + fraction(current.minY - source.minY, source.height - current.height) * (target.height - height)
+        return CGRect(x: x, y: y, width: width, height: height)
+    }
+
     private static func valid(_ rect: CGRect) -> Bool {
         rect.minX.isFinite && rect.minY.isFinite && rect.width.isFinite && rect.height.isFinite &&
             rect.width > 0 && rect.height > 0

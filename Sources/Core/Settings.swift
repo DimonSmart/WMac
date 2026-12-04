@@ -16,6 +16,10 @@ enum TaskbarButtonStyle: String, Codable, CaseIterable, Sendable {
     case iconsOnly, instanceNumbers, applicationNames, windowTitles
 }
 
+enum PreviewLayout: String, Codable, CaseIterable, Sendable {
+    case thumbnails, list, automatic
+    func usesList(windowCount: Int) -> Bool { self == .list || (self == .automatic && windowCount > 4) }
+}
 enum TaskbarGrouping: String, Codable, CaseIterable, Sendable {
     case byProcess, byApplication, byWindow
 }
@@ -25,6 +29,7 @@ struct AppGroupingPreference: Codable, Equatable, Sendable {
 }
 struct WMacSettings: Codable, Equatable, Sendable {
     enum Theme: String, Codable, CaseIterable, Sendable { case system, light, dark }
+    var previewLayout: PreviewLayout = .thumbnails
     var taskbarGrouping: TaskbarGrouping = .byProcess
     var appGroupingPreferences: [AppGroupingPreference] = []
     func grouping(for app: AppDefinition?) -> TaskbarGrouping {
@@ -72,11 +77,12 @@ struct WMacSettings: Codable, Equatable, Sendable {
 
     init() {}
     enum CodingKeys: String, CodingKey {
-        case taskbarGrouping, appGroupingPreferences, buttonStyle, maximumButtonWidth, allDisplays, height, magnification, opacity, theme, middleClick, dockGuidanceSeen, hideSystemDock, hoverPreviews, showWindowThumbnails, appPreviewPreferences, windowArrangementShortcuts, reserveTaskbarSpace
+        case previewLayout, taskbarGrouping, appGroupingPreferences, buttonStyle, maximumButtonWidth, allDisplays, height, magnification, opacity, theme, middleClick, dockGuidanceSeen, hideSystemDock, hoverPreviews, showWindowThumbnails, appPreviewPreferences, windowArrangementShortcuts, reserveTaskbarSpace
     }
     init(from decoder: Decoder) throws {
         self.init()
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        previewLayout = try c.decodeIfPresent(PreviewLayout.self, forKey: .previewLayout) ?? .thumbnails
         taskbarGrouping = try c.decodeIfPresent(TaskbarGrouping.self, forKey: .taskbarGrouping) ?? .byProcess
         appGroupingPreferences = try c.decodeIfPresent([AppGroupingPreference].self, forKey: .appGroupingPreferences) ?? []
         buttonStyle = try c.decodeIfPresent(TaskbarButtonStyle.self, forKey: .buttonStyle) ?? .iconsOnly

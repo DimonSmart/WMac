@@ -408,12 +408,10 @@ enum TaskbarPlacement: Hashable, Sendable {
             } else if let instance = button.instance, groupingSettings.grouping(for: button.application) == .byWindow,
                       let windows = windowProjection[instance.id], !windows.isEmpty {
                 for window in windows {
-                    var value = TaskbarButton(id: .window(window.identity), pinID: button.pinID,
+                    let value = TaskbarButton(id: .window(window.identity), pinID: button.pinID,
                         application: button.application, instance: instance, name: button.name, ordinal: button.ordinal,
                         isActive: instance.id == active && window.isFocused, availability: button.availability,
                         customName: button.customName, grouping: .byWindow, window: window)
-                    // Only the canonical pinned process owns the persistent pin slot.
-                    if value.pinID == nil { value.customName = button.customName }
                     projected.append(value); projectedSlots[value.id] = slot
                 }
             } else {

@@ -215,6 +215,15 @@ import ServiceManagement
         behavior.addArrangedSubview(text(tr("Control+Option+arrows place the current window; U/I/J/K choose corners; D/F/G and E/R/T choose thirds; Enter maximizes; Shift+Up maximizes height; = and - resize; C centers; Delete restores. Requires Accessibility.", "Control+Option+стрелки размещают текущее окно; U/I/J/K выбирают углы; D/F/G и E/R/T — трети; Enter разворачивает; Shift+↑ растягивает по высоте; = и - меняют размер; C центрирует; Delete восстанавливает. Нужен Универсальный доступ.")))
         if let status = runtime.windowArrangementShortcuts.statusMessage { behavior.addArrangedSubview(text(status)) }
         let previews = section(tr("Window Previews", "Предпросмотр окон"))
+        previews.addArrangedSubview(text(tr("Preview Layout", "Вид предпросмотра")))
+        let layout = NSPopUpButton()
+        layout.identifier = NSUserInterfaceItemIdentifier("previewLayout")
+        layout.addItems(withTitles: [tr("Thumbnails", "Миниатюры"), tr("List", "Список"), tr("Automatic", "Автоматически")])
+        layout.selectItem(at: PreviewLayout.allCases.firstIndex(of: value.previewLayout) ?? 0)
+        layout.target = self; layout.action = #selector(previewLayoutChanged(_:))
+        layout.isEnabled = runtime.settings.ready
+        previews.addArrangedSubview(layout)
+        previews.addArrangedSubview(text(tr("Automatic opens a list for more than four windows. List never captures thumbnails.", "Автоматический режим открывает список при числе окон больше четырёх. В списке снимки не создаются.")))
         previews.addArrangedSubview(text(tr("Show window cards after hovering over a running instance for 450 ms.", "Показывать карточки окон спустя 450 мс наведения на запущенный экземпляр.")))
         let hover = NSPopUpButton()
         hover.identifier = NSUserInterfaceItemIdentifier("hoverPreviews")
@@ -270,6 +279,11 @@ import ServiceManagement
             }
             if let root = tabs.selectedTabViewItem?.view, let next = matching(root) { window?.makeFirstResponder(next) }
         }
+    }
+    @objc private func previewLayoutChanged(_ sender: NSPopUpButton) {
+        guard PreviewLayout.allCases.indices.contains(sender.indexOfSelectedItem) else { return }
+        let layout = PreviewLayout.allCases[sender.indexOfSelectedItem]
+        runtime.settings.edit { $0.previewLayout = layout }
     }
     @objc private func groupingChanged(_ sender: NSPopUpButton) {
         guard TaskbarGrouping.allCases.indices.contains(sender.indexOfSelectedItem) else { return }

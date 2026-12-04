@@ -21,6 +21,8 @@ import Foundation
     let b = AppDefinition(url: URL(fileURLWithPath: "/Applications/B.app"), bundleID: "a")
     value.dockGuidanceSeen = true; value.hideSystemDock = true; value.reserveTaskbarSpace = true
     value.hoverPreviews = .always; value.showWindowThumbnails = false; value.setHoverOverride(.disabled, for: b)
+    value.previewLayout = .list
+    check(PreviewLayout.automatic.usesList(windowCount: 5) && !PreviewLayout.automatic.usesList(windowCount: 4), "automatic preview selects compact list for many windows")
     value.taskbarGrouping = .byApplication; value.setGroupingOverride(.byWindow, for: a)
     check(value.grouping(for: a) == .byWindow && value.grouping(for: b) == .byApplication, "per-app grouping overrides exact application identity")
     value.buttonStyle = .windowTitles; value.maximumButtonWidth = 240
@@ -66,6 +68,7 @@ import Foundation
             : "{\"version\":\(version),\"settings\":{\"height\":52}}"
         try Data(old.utf8).write(to: url)
         let migrated = try await store.load()
+        check(migrated.previewLayout == .thumbnails, "legacy preview layout defaults")
         check(migrated.taskbarGrouping == .byProcess && migrated.appGroupingPreferences.isEmpty, "legacy grouping defaults")
         check(migrated.buttonStyle == .iconsOnly && migrated.maximumButtonWidth == 180, "legacy button style defaults")
         check(migrated.magnification == 0, "settings v\(version) without magnification migrate with effect Off")

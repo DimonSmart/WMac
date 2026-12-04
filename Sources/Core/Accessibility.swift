@@ -615,16 +615,18 @@ final class AccessibilityService: @unchecked Sendable {
     /// arrange(), this may restore a previously adjusted, now-unfocused window.
     /// The current AX identity, process lifetime and expected frame are rechecked
     /// on the serialized Accessibility queue before any write.
-    func arrangeReservation(_ instance: InstanceID, windowID: UUID, expected: CGRect, target: CGRect) async -> Bool {
+    func arrangeReservation(_ instance: InstanceID, windowID: UUID, expected: CGRect, target: CGRect,
+                            identity: WindowIdentity? = nil, targetDisplayID: UInt32? = nil) async -> Bool {
         await withCheckedContinuation { continuation in
             queue.async {
                 func fail() { continuation.resume(returning: false) }
-                guard self.boundary.trusted(), self.boundary.live(instance),
+                func displayIsCurrent() -> Bool { targetDisplayID.map { CGDisplayIsActive($0) != 0 } ?? true }
+                guard self.boundary.trusted(), self.boundary.live(instance), displayIsCurrent(),
                       target.minX.isFinite, target.minY.isFinite, target.width.isFinite,
                       target.height.isFinite, target.width > 0, target.height > 0,
                       case .windows = self.refresh(instance),
                       let record = self.states[instance]?.records.first(where: {
-                          $0.snapshot.id == windowID && !$0.snapshot.isMinimized &&
+                          $0.snapshot.id == windowID && (identity == nil || $0.snapshot.identity == identity) && !$0.snapshot.isMinimized &&
                           $0.snapshot.role == kAXWindowRole as String &&
                           ($0.snapshot.subrole == nil || $0.snapshot.subrole == kAXStandardWindowSubrole as String)
                       }),
@@ -647,12 +649,12 @@ final class AccessibilityService: @unchecked Sendable {
                 var origin = target.origin, size = target.size
                 guard let position = AXValueCreate(.cgPoint, &origin),
                       let dimensions = AXValueCreate(.cgSize, &size),
-                      self.boundary.live(instance) else {
+                      self.boundary.live(instance), displayIsCurrent() else {
                     fail()
                     return
                 }
                 let resized = AXUIElementSetAttributeValue(record.element, kAXSizeAttribute as CFString, dimensions)
-                guard resized == .success, self.boundary.live(instance) else {
+                guard resized == .success, self.boundary.live(instance), displayIsCurrent() else {
                     fail()
                     return
                 }
@@ -681,7 +683,29 @@ final class AccessibilityService: @unchecked Sendable {
     }
     private struct Prepared: Sendable { let outcome: WindowActionResult.Outcome; let message: String }
     func select(_ window: WindowReference) async -> WindowActionResult {
-        await act(window.instance, selected: window.id, toggle: false, active: false)
+        await act(window.instance, selected: window.identity, toggle: false, active: false)
+    }
+    func minimize(_ window: WindowReference) async -> WindowActionResult {
+        await withCheckedContinuation { continuation in
+            queue.async {
+                func result(_ outcome: WindowActionResult.Outcome, _ message: String) -> WindowActionResult {
+                    WindowActionResult(outcome: outcome, message: message, activationAccepted: false)
+                }
+                guard self.boundary.trusted(), case .windows = self.refresh(window.instance),
+                      let record = self.states[window.instance]?.records.first(where: { $0.snapshot.identity == window.identity }),
+                      record.snapshot.canMinimize, self.boundary.live(window.instance) else {
+                    continuation.resume(returning: result(.unavailable, "The selected window cannot be minimized or is no longer available.")); return
+                }
+                if record.snapshot.isMinimized {
+                    continuation.resume(returning: result(.minimized, "The selected window is already minimized.")); return
+                }
+                if let error = self.boundary.perform(window.instance, record.element, .minimize) {
+                    continuation.resume(returning: result(.unavailable, error)); return
+                }
+                self.publishChange(window.instance)
+                continuation.resume(returning: result(.minimized, "Minimized the selected window."))
+            }
+        }
     }
     func close(_ window: WindowReference) async -> WindowActionResult {
         await withCheckedContinuation { continuation in
@@ -711,7 +735,7 @@ final class AccessibilityService: @unchecked Sendable {
     func switchTo(_ instance: InstanceID, minimizeIfActive: Bool = false, isActive: Bool = false) async -> WindowActionResult {
         await act(instance, selected: nil, toggle: minimizeIfActive, active: isActive)
     }
-    private func act(_ id: InstanceID, selected: UUID?, toggle: Bool, active: Bool) async -> WindowActionResult {
+    private func act(_ id: InstanceID, selected: WindowIdentity?, toggle: Bool, active: Bool) async -> WindowActionResult {
         let prepared: Prepared = await withCheckedContinuation { continuation in
             queue.async {
                 let refreshed = self.refresh(id)
@@ -722,7 +746,7 @@ final class AccessibilityService: @unchecked Sendable {
                     continuation.resume(returning: Prepared(outcome: .activatedOnly, message: "Window state unavailable; attempted process activation.")); return
                 }
                 let selectedRecord: Record?
-                if let selected { selectedRecord = state.records.first { $0.snapshot.id == selected } }
+                if let selected { selectedRecord = state.records.first { $0.snapshot.identity == selected } }
                 else {
                     let preferred = state.minimizedByToggle ?? state.lastActive
                     selectedRecord = state.records.first { $0.snapshot.id == preferred }

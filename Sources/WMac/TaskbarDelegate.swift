@@ -170,9 +170,9 @@ func tr(_ en: String, _ ru: String) -> String {
         if CommandLine.arguments.contains("--settings") { showSettings() }
     }
     func render() {
+        refreshWindowProjection()
         let snapshot = coordinator.snapshot
         let live = Set(monitor.snapshot.map(\.id))
-        refreshWindowProjection()
         windowTitles = windowTitles.filter { live.contains($0.key) }
         initialTitleRequests = initialTitleRequests.intersection(live)
         if accessibility.trusted, let active = snapshot.activeInstance,
