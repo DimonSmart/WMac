@@ -33,7 +33,7 @@ struct ResolvedPin: Equatable, Sendable {
     let availability: PinAvailability
     let recoveryNote: String?
 }
-enum TaskbarButtonID: Hashable, Sendable { case pin(UUID), instance(InstanceID) }
+enum TaskbarButtonID: Hashable, Sendable { case pin(UUID), instance(InstanceID), application(AppDefinition), window(WindowIdentity) }
 struct TaskbarButton: Identifiable, Sendable {
     let id: TaskbarButtonID
     let pinID: UUID?
@@ -43,7 +43,24 @@ struct TaskbarButton: Identifiable, Sendable {
     let ordinal: Int?
     let isActive: Bool
     let availability: PinAvailability
-    var tooltip: String { ordinal.map { "\(name) — instance \($0)" } ?? name }
+    var customName: String? = nil
+    var grouping: TaskbarGrouping = .byProcess
+    var groupedMembers: [InstanceID] = []
+    var window: WindowReference? = nil
+    var memberIDs: [InstanceID] { groupedMembers.isEmpty ? (instance.map { [$0.id] } ?? []) : groupedMembers }
+    var tooltip: String { ordinal.map { "\(customName ?? name) — instance \($0)" } ?? (customName ?? name) }
+    func displayTitle(style: TaskbarButtonStyle, windowTitle: String?) -> String? {
+        guard style != .iconsOnly else { return nil }
+        if let customName { return customName }
+        switch style {
+        case .iconsOnly: return nil
+        case .instanceNumbers: return ordinal.map { "#\($0)" }
+        case .applicationNames: return name
+        case .windowTitles:
+            if let windowTitle = window?.title ?? windowTitle, !windowTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return windowTitle }
+            return name
+        }
+    }
 }
 struct TaskbarSnapshot: Sendable {
     let buttons: [TaskbarButton]
@@ -76,10 +93,15 @@ enum TaskbarPlacement: Hashable, Sendable {
     private var instances: [Instance] = []
     private var active: InstanceID?
     private var order: [InstanceID] = []
+    private var instanceOrdinals: [InstanceID: Int] = [:]
+    private var instanceNames: [InstanceID: String] = [:]
     private var assignments: [UUID: InstanceID] = [:]
     private var placements: [TaskbarPlacement] = []
     private var processPlacements: [InstanceID: TaskbarPlacement] = [:]
     private var buttonPlacements: [TaskbarButtonID: TaskbarPlacement] = [:]
+    private var groupedPlacements: [TaskbarButtonID: Set<TaskbarPlacement>] = [:]
+    private var groupingSettings = WMacSettings()
+    private(set) var windowProjection: [InstanceID: [WindowReference]] = [:]
     private(set) var snapshot = TaskbarSnapshot(buttons: [], activeInstance: nil)
     var changed: ((TaskbarSnapshot) -> Void)?
     var discoveredLayout: (() -> Void)?
@@ -109,11 +131,48 @@ enum TaskbarPlacement: Hashable, Sendable {
     func apply(_ values: [Instance], active: InstanceID?) {
         var seen = Set<InstanceID>()
         instances = values.filter { seen.insert($0.id).inserted }
+        windowProjection = windowProjection.filter { seen.contains($0.key) }
+        instanceOrdinals = instanceOrdinals.filter { seen.contains($0.key) }
+        instanceNames = instanceNames.filter { seen.contains($0.key) }
+        var highest: [AppDefinition: Int] = [:]
+        for instance in instances {
+            if let app = instance.definition, let number = instanceOrdinals[instance.id] {
+                highest[app] = max(highest[app] ?? 0, number)
+            }
+        }
+        for instance in instances.sorted(by: Self.earlier) where instanceOrdinals[instance.id] == nil {
+            if let app = instance.definition {
+                let number = (highest[app] ?? 0) + 1
+                instanceOrdinals[instance.id] = number
+                highest[app] = number
+            } else { instanceOrdinals[instance.id] = 1 }
+        }
         self.active = active.flatMap { id in instances.contains(where: { $0.id == id }) ? id : nil }
         let live = Set(instances.map(\.id))
         order.removeAll { !live.contains($0) }
         let known = Set(order)
         order += instances.filter { !known.contains($0.id) }.sorted(by: Self.earlier).map(\.id)
+        compose()
+    }
+    func configureGrouping(_ settings: WMacSettings) {
+        guard groupingSettings.taskbarGrouping != settings.taskbarGrouping ||
+            groupingSettings.appGroupingPreferences != settings.appGroupingPreferences else { return }
+        groupingSettings = settings
+        compose()
+    }
+    func setWindowProjection(_ value: [InstanceID: [WindowReference]]) {
+        let ordered = Dictionary(uniqueKeysWithValues: value.map { instance, windows in
+            let previous = windowProjection[instance] ?? []
+            let ranks = Dictionary(uniqueKeysWithValues: previous.enumerated().map { ($0.element.identity, $0.offset) })
+            let sorted = windows.enumerated().sorted {
+                let left = ranks[$0.element.identity] ?? (previous.count + $0.offset)
+                let right = ranks[$1.element.identity] ?? (previous.count + $1.offset)
+                return left < right
+            }.map(\.element)
+            return (instance, sorted)
+        })
+        guard windowProjection != ordered else { return }
+        windowProjection = ordered
         compose()
     }
     /// Used to persist the exact intended layout before publishing a pin addition.
@@ -142,7 +201,9 @@ enum TaskbarPlacement: Hashable, Sendable {
         pins.append(pin)
         placements = next
         // A formerly temporary process can now be represented by the new pin.
-        if let button, case .instance(let instance) = button {
+        if let button,
+           let instance = snapshot.buttons.first(where: { $0.id == button })?.instance?.id ??
+                processPlacements.first(where: { $0.value == buttonPlacements[button] })?.key {
             assignments[pin.pin.id] = instance
             processPlacements[instance] = nil
         }
@@ -195,22 +256,26 @@ enum TaskbarPlacement: Hashable, Sendable {
         guard let source = buttonPlacements[id],
               let oldVisible = snapshot.buttons.firstIndex(where: { $0.id == id }) else { return nil }
         var next = placements
-        guard let oldPlacement = next.firstIndex(of: source) else { return nil }
-        next.remove(at: oldPlacement)
+        let moving = groupedPlacements[id] ?? [source]
+        let movingSlots = next.filter { moving.contains($0) }
+        guard !movingSlots.isEmpty else { return nil }
+        next.removeAll { moving.contains($0) }
         let otherButtons = snapshot.buttons.filter { $0.id != id }
         var desired = min(max(0, toIndex), snapshot.buttons.count)
         if desired > oldVisible { desired -= 1 }
         desired = min(max(0, desired), otherButtons.count)
-        if desired < otherButtons.count,
-           let anchor = buttonPlacements[otherButtons[desired].id],
-           let destination = next.firstIndex(of: anchor) {
-            next.insert(source, at: destination)
-        } else if let last = otherButtons.last, let anchor = buttonPlacements[last.id],
-                  let destination = next.firstIndex(of: anchor) {
-            next.insert(source, at: destination + 1)
-        } else {
-            next.insert(source, at: 0)
-        }
+        if desired < otherButtons.count, let anchor = buttonPlacements[otherButtons[desired].id],
+           moving.contains(anchor) { return placements }
+        let following = otherButtons.dropFirst(desired).compactMap { buttonPlacements[$0.id] }
+            .first { !moving.contains($0) }
+        if let following, let destination = next.firstIndex(of: following) {
+            next.insert(contentsOf: movingSlots, at: destination)
+        } else if let preceding = otherButtons.prefix(desired).reversed().compactMap({ buttonPlacements[$0.id] })
+                    .first(where: { !moving.contains($0) }), let destination = next.firstIndex(of: preceding) {
+            let last = groupedPlacements[otherButtons.prefix(desired).last!.id] ?? [preceding]
+            let after = next.lastIndex(where: { last.contains($0) }) ?? destination
+            next.insert(contentsOf: movingSlots, at: after + 1)
+        } else { next.insert(contentsOf: movingSlots, at: 0) }
         return next
     }
 
@@ -235,6 +300,14 @@ enum TaskbarPlacement: Hashable, Sendable {
                                   availability: old.availability, recoveryNote: old.recoveryNote)
         compose()
     }
+    @discardableResult func renameInstance(_ id: InstanceID, to name: String?) -> Bool {
+        guard instances.contains(where: { $0.id == id }) else { return false }
+        let trimmed = name?.trimmingCharacters(in: .whitespacesAndNewlines)
+        instanceNames[id] = trimmed.flatMap { $0.isEmpty ? nil : $0 }
+        compose()
+        return true
+    }
+    func instanceName(_ id: InstanceID) -> String? { instanceNames[id] }
     func instance(for button: TaskbarButtonID) -> InstanceID? { snapshot.buttons.first { $0.id == button }?.instance?.id }
     private static func earlier(_ a: Instance, _ b: Instance) -> Bool {
         a.id.startDate == b.id.startDate ? a.id.pid < b.id.pid : a.id.startDate < b.id.startDate
@@ -256,13 +329,7 @@ enum TaskbarPlacement: Hashable, Sendable {
         var used = Set<InstanceID>()
         var buttons: [TaskbarButton] = []
         var buttonSlots: [TaskbarButtonID: TaskbarPlacement] = [:]
-        func ordinal(_ instance: Instance) -> Int {
-            let matches = instances.filter { other in
-                if let definition = instance.definition { return other.definition == definition }
-                return other.id == instance.id
-            }.sorted(by: Self.earlier)
-            return (matches.firstIndex(where: { $0.id == instance.id }) ?? 0) + 1
-        }
+        func ordinal(_ instance: Instance) -> Int { instanceOrdinals[instance.id] ?? 1 }
         for resolved in pins {
             let pin = resolved.pin
             let matches = instances.filter { $0.definition == pin.application }.sorted(by: Self.earlier)
@@ -274,7 +341,7 @@ enum TaskbarPlacement: Hashable, Sendable {
             let button = TaskbarButton(id: .pin(pin.id), pinID: pin.id, application: pin.application,
                                        instance: instance, name: instance?.name ?? pin.name,
                                        ordinal: instance.map(ordinal), isActive: instance?.id == active && instance != nil,
-                                       availability: resolved.availability)
+                                       availability: resolved.availability, customName: instance.flatMap { instanceNames[$0.id] })
             buttons.append(button)
             let slot = TaskbarPlacement.saved(.pin(pin.id))
             buttonSlots[button.id] = slot
@@ -319,13 +386,50 @@ enum TaskbarPlacement: Hashable, Sendable {
             taken.insert(slot)
             let button = TaskbarButton(id: .instance(id), pinID: nil, application: instance.definition,
                                        instance: instance, name: instance.name, ordinal: ordinal(instance),
-                                       isActive: id == active, availability: .available)
+                                       isActive: id == active, availability: .available, customName: instanceNames[id])
             buttons.append(button); buttonSlots[button.id] = slot
         }
         let ranks = Dictionary(uniqueKeysWithValues: placements.enumerated().map { ($0.element, $0.offset) })
         buttons.sort { (ranks[buttonSlots[$0.id]!] ?? Int.max) < (ranks[buttonSlots[$1.id]!] ?? Int.max) }
-        buttonPlacements = buttonSlots
-        snapshot = TaskbarSnapshot(buttons: buttons, activeInstance: active)
+        let canonical = buttons
+        let groups = Dictionary(grouping: canonical.compactMap { button -> TaskbarButton? in
+            guard let app = button.application, groupingSettings.grouping(for: app) == .byApplication else { return nil }
+            return button
+        }, by: { $0.application! })
+        var projected: [TaskbarButton] = []
+        var projectedSlots: [TaskbarButtonID: TaskbarPlacement] = [:]
+        groupedPlacements = [:]
+        for button in canonical {
+            guard let slot = buttonSlots[button.id] else { continue }
+            if let app = button.application, let group = groups[app] {
+                let anchor = group.first(where: { $0.pinID != nil }) ?? group[0]
+                guard button.id == anchor.id else { continue }
+                let members = group.compactMap(\.instance)
+                let single = members.count == 1 ? members[0] : nil
+                let id: TaskbarButtonID = anchor.pinID.map(TaskbarButtonID.pin) ?? .application(app)
+                let value = TaskbarButton(id: id, pinID: anchor.pinID, application: app,
+                    instance: single, name: members.first?.name ?? anchor.name,
+                    ordinal: single.flatMap { instanceOrdinals[$0.id] },
+                    isActive: members.contains { $0.id == active }, availability: anchor.availability,
+                    customName: single.flatMap { instanceNames[$0.id] }, grouping: .byApplication,
+                    groupedMembers: members.map(\.id))
+                projected.append(value); projectedSlots[id] = slot
+                groupedPlacements[id] = Set(group.compactMap { buttonSlots[$0.id] })
+            } else if let instance = button.instance, groupingSettings.grouping(for: button.application) == .byWindow,
+                      let windows = windowProjection[instance.id], !windows.isEmpty {
+                for window in windows {
+                    let value = TaskbarButton(id: .window(window.identity), pinID: button.pinID,
+                        application: button.application, instance: instance, name: button.name, ordinal: button.ordinal,
+                        isActive: instance.id == active && window.isFocused, availability: button.availability,
+                        customName: button.customName, grouping: .byWindow, window: window)
+                    projected.append(value); projectedSlots[value.id] = slot
+                }
+            } else {
+                projected.append(button); projectedSlots[button.id] = slot
+            }
+        }
+        buttonPlacements = projectedSlots
+        snapshot = TaskbarSnapshot(buttons: projected, activeInstance: active)
         changed?(snapshot)
         if savedLayout != oldSaved { discoveredLayout?() }
     }

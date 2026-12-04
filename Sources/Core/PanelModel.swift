@@ -53,9 +53,13 @@ struct ButtonCapture: Sendable {
     let button: TaskbarButtonID
     let instance: InstanceID?
     let application: AppDefinition?
-    init(_ value: TaskbarButton) { button = value.id; instance = value.instance?.id; application = value.application }
+    let pinID: UUID?
+    let memberIDs: [InstanceID]
+    let window: WindowReference?
+    let grouping: TaskbarGrouping
+    init(_ value: TaskbarButton) { button = value.id; instance = value.instance?.id; application = value.application; pinID = value.pinID; memberIDs = value.memberIDs; window = value.window; grouping = value.grouping }
     func matches(_ snapshot: TaskbarSnapshot) -> Bool {
-        snapshot.buttons.contains { $0.id == button && $0.instance?.id == instance && $0.application == application }
+        snapshot.buttons.contains { $0.id == button && $0.instance?.id == instance && $0.application == application && $0.pinID == pinID && $0.grouping == grouping && Set($0.memberIDs) == Set(memberIDs) && $0.window?.identity == window?.identity }
     }
 }
 struct PanelPreferences {

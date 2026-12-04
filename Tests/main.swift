@@ -59,6 +59,75 @@ check(state.relink(secondPin.pin.id, to: resolved(c)) && state.pins.first?.pin.i
 state.remove(pinned.pin.id)
 check(state.snapshot.buttons.contains { $0.id == .instance(reusedOne.id) }, "unpin returns live instance to temporary order")
 
+let presentation = TaskbarCoordinator()
+presentation.apply([one, two, three], active: two.id)
+let stableButton = presentation.snapshot.buttons.first { $0.instance?.id == two.id }!
+check(stableButton.ordinal == 2, "initial ordinal is deterministic")
+presentation.apply([two, three], active: two.id)
+check(presentation.snapshot.buttons.first { $0.instance?.id == two.id }?.ordinal == 2 &&
+      presentation.snapshot.buttons.first { $0.instance?.id == three.id }?.ordinal == 3, "termination does not renumber survivors")
+check(presentation.renameInstance(two.id, to: " Work "), "rename accepts a live lifetime")
+let renamed = presentation.snapshot.buttons.first { $0.instance?.id == two.id }!
+check(renamed.id == stableButton.id && renamed.displayTitle(style: .windowTitles, windowTitle: "Document") == "Work",
+      "custom name wins over window title without changing button identity")
+check(renamed.displayTitle(style: .iconsOnly, windowTitle: nil) == nil, "icons-only stays icon-only")
+check(presentation.renameInstance(two.id, to: nil), "reset accepts a live lifetime")
+let reset = presentation.snapshot.buttons.first { $0.instance?.id == two.id }!
+check(reset.displayTitle(style: .windowTitles, windowTitle: "Document") == "Document" &&
+      reset.displayTitle(style: .windowTitles, windowTitle: "") == "A" &&
+      reset.displayTitle(style: .instanceNumbers, windowTitle: nil) == "#2", "automatic labels and fallback")
+_ = presentation.renameInstance(two.id, to: "Old")
+let recycled = fixture(12, 100)
+presentation.apply([three, recycled], active: nil)
+check(presentation.instanceName(two.id) == nil && presentation.instanceName(recycled.id) == nil &&
+      !presentation.renameInstance(two.id, to: "Stale"), "rename cannot leak across PID reuse")
+
+let oldResource = ProcessResourceSample(timestamp: 10, cpuSeconds: 20, rssBytes: 100, uptime: 10, status: .running)
+let newResource = ProcessResourceSample(timestamp: 12, cpuSeconds: 23, rssBytes: 200, uptime: 12, status: .running)
+check(newResource.cpuPercent(since: oldResource) == 150 && oldResource.cpuPercent(since: nil) == nil,
+      "CPU is delta-based and can exceed one logical core")
+check(oldResource.cpuPercent(since: newResource) == nil, "invalid elapsed time and counter reset do not produce CPU data")
+let readings = [
+    one.id: ProcessResourceReading(cpuPercent: 150, rssBytes: 200, uptime: 12, status: .running),
+    two.id: ProcessResourceReading(cpuPercent: 25, rssBytes: 300, uptime: 12, status: .running)
+]
+let aggregate = ProcessResourceAggregate.calculate(ids: [one.id, one.id, two.id], readings: readings)
+check(aggregate.cpuPercent == 175 && aggregate.rssBytes == 500 && aggregate.instanceCount == 2,
+      "resource aggregation deduplicates processes represented by several windows")
+let partialResources = ProcessResourceAggregate.calculate(ids: [one.id, three.id], readings: readings)
+check(partialResources.cpuPercent == nil && partialResources.rssBytes == nil, "unknown samples are not silently counted as zero")
+let sourceArea = CGRect(x: 0, y: 0, width: 1200, height: 800)
+let negativeArea = CGRect(x: -1000, y: 20, width: 1000, height: 700)
+let movedWindow = WindowArrangement.movedFrame(CGRect(x: 800, y: 400, width: 400, height: 400),
+                                                from: sourceArea, to: negativeArea)
+check(movedWindow == CGRect(x: -400, y: 320, width: 400, height: 400),
+      "move window preserves relative position and size on negative-coordinate display")
+check(WindowArrangement.movedFrame(CGRect(x: 0, y: 0, width: 1400, height: 900),
+                                   from: sourceArea, to: negativeArea) == negativeArea,
+      "move to smaller display clamps oversized windows")
+let groupingState = TaskbarCoordinator()
+groupingState.apply([one, two, elsewhere], active: two.id)
+let originalLayout = groupingState.savedLayout
+var groupingSettings = WMacSettings(); groupingSettings.taskbarGrouping = .byApplication
+groupingState.configureGrouping(groupingSettings)
+let group = groupingState.snapshot.buttons.first { $0.application == a }!
+check(group.memberIDs.count == 2 && group.isActive && groupingState.snapshot.buttons.count == 2 &&
+      group.instance == nil, "application grouping is a projection with no ambiguous process action")
+groupingSettings.setGroupingOverride(.byWindow, for: a)
+groupingState.configureGrouping(groupingSettings)
+check(groupingState.snapshot.buttons.count == 3, "window grouping falls back to process before enumeration")
+let firstWindow = WindowReference(id: UUID(), instance: one.id, title: "First", isMinimized: false, isFocused: true, canMinimize: true)
+let secondWindow = WindowReference(id: UUID(), instance: one.id, title: "Second", isMinimized: true, isFocused: false, canMinimize: true)
+groupingState.setWindowProjection([one.id: [firstWindow, secondWindow]])
+check(groupingState.snapshot.buttons.contains { $0.id == .window(secondWindow.identity) } &&
+      groupingState.snapshot.buttons.count == 4, "window projection includes minimized windows and no-window process fallback")
+let windowButton = groupingState.snapshot.buttons.first { $0.id == .window(firstWindow.identity) }!
+check(windowButton.displayTitle(style: .windowTitles, windowTitle: "Other") == "First", "window button uses its own title")
+groupingState.setWindowProjection([:])
+check(!ButtonCapture(windowButton).matches(groupingState.snapshot), "vanished window rejects captured actions")
+groupingState.configureGrouping(WMacSettings())
+check(groupingState.savedLayout == originalLayout && groupingState.snapshot.buttons.count == 3, "grouping preserves saved slots and default process mode")
+
 let directory = FileManager.default.temporaryDirectory.appendingPathComponent("wmac-model-\(UUID())")
 try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
 defer { try? FileManager.default.removeItem(at: directory) }

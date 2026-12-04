@@ -135,9 +135,38 @@ import ServiceManagement
         button(general, tr("Dock settings…", "Настройки Dock…")) { [weak self] in self?.runtime.dockSettings() }
         button(general, tr("Reset settings…", "Сбросить настройки…")) { [weak self] in self?.confirmReset(recovery: false) }
         let appearance = section(tr("Appearance", "Вид"))
+        appearance.addArrangedSubview(text(tr("Taskbar Button Style", "Стиль кнопок панели")))
+        let style = NSPopUpButton()
+        style.identifier = NSUserInterfaceItemIdentifier("buttonStyle")
+        style.addItems(withTitles: [tr("Icons only", "Только иконки"), tr("Instance numbers", "Номера экземпляров"),
+                                   tr("Application names", "Названия приложений"), tr("Window titles", "Заголовки окон")])
+        style.selectItem(at: TaskbarButtonStyle.allCases.firstIndex(of: value.buttonStyle) ?? 0)
+        style.target = self; style.action = #selector(buttonStyleChanged(_:))
+        style.isEnabled = runtime.settings.ready
+        style.setAccessibilityLabel(tr("Taskbar Button Style", "Стиль кнопок панели"))
+        appearance.addArrangedSubview(style)
+        appearance.addArrangedSubview(text(tr("Maximum Button Width: \(Int(value.maximumButtonWidth)) pt", "Максимальная ширина кнопки: \(Int(value.maximumButtonWidth)) пт")))
+        let buttonWidth = NSSlider(value: value.maximumButtonWidth, minValue: 80, maxValue: 320, target: self, action: #selector(buttonWidthChanged(_:)))
+        buttonWidth.identifier = NSUserInterfaceItemIdentifier("maximumButtonWidth")
+        buttonWidth.isContinuous = false
+        buttonWidth.isEnabled = runtime.settings.ready && value.buttonStyle != .iconsOnly
+        buttonWidth.widthAnchor.constraint(equalToConstant: 380).isActive = true
+        buttonWidth.setAccessibilityLabel(tr("Maximum Button Width", "Максимальная ширина кнопки"))
+        appearance.addArrangedSubview(buttonWidth)
+        appearance.addArrangedSubview(text(tr("Magnification is available in Icons only mode; your setting is preserved.", "Увеличение доступно в режиме «Только иконки»; настройка сохраняется.")))
         appearance.addArrangedSubview(text(tr("Panel height: \(Int(value.height)) pt", "Высота панели: \(Int(value.height)) пт")))
         let height = LiveSettingsSlider(value: value.height, minValue: 40, maxValue: 64, target: self, action: #selector(heightChanged(_:)))
         height.identifier = NSUserInterfaceItemIdentifier("height"); height.isContinuous = true; height.numberOfTickMarks = 25; height.allowsTickMarkValuesOnly = true; height.setAccessibilityLabel(tr("Panel height", "Высота панели")); height.widthAnchor.constraint(equalToConstant: 380).isActive = true; appearance.addArrangedSubview(height)
+        appearance.addArrangedSubview(text(tr("Process Resource Indicators", "Индикаторы ресурсов процессов")))
+        let resourceMode = NSPopUpButton()
+        resourceMode.identifier = NSUserInterfaceItemIdentifier("resourceIndicators")
+        resourceMode.addItems(withTitles: [tr("Disabled", "Отключено"), tr("On demand", "По запросу"), tr("Always visible", "Всегда видны")])
+        resourceMode.selectItem(at: ProcessResourceIndicators.allCases.firstIndex(of: value.resourceIndicators) ?? 1)
+        resourceMode.target = self; resourceMode.action = #selector(resourceIndicatorsChanged(_:))
+        resourceMode.isEnabled = runtime.settings.ready
+        appearance.addArrangedSubview(resourceMode)
+        appearance.addArrangedSubview(text(tr("Blue: CPU (one core = 100%). Purple: RSS relative to system RAM. Details in the process menu.",
+            "Синий: CPU (одно ядро = 100%). Фиолетовый: RSS относительно ОЗУ. Подробности в меню процесса.")))
         let base = DockMagnificationLayout.baseSize(panelHeight: value.height)
         let magnificationLabel = value.magnification == 0 ? tr("Off", "Выкл.") : "\(Int(value.maximumIconSize)) pt"
         appearance.addArrangedSubview(text(tr("Magnification: \(magnificationLabel)", "Увеличение: \(magnificationLabel)")))
@@ -148,7 +177,7 @@ import ServiceManagement
         magnification.widthAnchor.constraint(equalToConstant: 380).isActive = true
         appearance.addArrangedSubview(magnification)
         let theme = NSPopUpButton(); theme.identifier = NSUserInterfaceItemIdentifier("theme"); theme.addItems(withTitles: [tr("System", "Системная"), tr("Light", "Светлая"), tr("Dark", "Тёмная")]); theme.selectItem(at: WMacSettings.Theme.allCases.firstIndex(of: value.theme) ?? 0); theme.target = self; theme.action = #selector(themeChanged(_:)); theme.setAccessibilityLabel(tr("Appearance", "Оформление")); appearance.addArrangedSubview(theme)
-        appearance.addArrangedSubview(text(tr("Background opacity: \(Int(value.opacity * 100))% (35–100%). Labels appear in tooltips.", "Непрозрачность фона: \(Int(value.opacity * 100))% (35–100%). Подписи — в подсказках.")))
+        appearance.addArrangedSubview(text(tr("Background opacity: \(Int(value.opacity * 100))% (35–100%). Full labels are available in tooltips.", "Непрозрачность фона: \(Int(value.opacity * 100))% (35–100%). Полные подписи доступны в подсказках.")))
         let opacity = NSSlider(value: value.opacity, minValue: 0.35, maxValue: 1, target: self, action: #selector(opacityChanged(_:))); opacity.identifier = NSUserInterfaceItemIdentifier("opacity"); opacity.isContinuous = false; opacity.widthAnchor.constraint(equalToConstant: 380).isActive = true; opacity.setAccessibilityLabel(tr("Background opacity", "Непрозрачность фона")); appearance.addArrangedSubview(opacity)
         for slider in [height, magnification] {
             slider.trackingChanged = { [weak self] tracking in
@@ -157,7 +186,32 @@ import ServiceManagement
             }
         }
         for control in [height as NSControl, magnification, theme, opacity] { control.isEnabled = runtime.settings.ready }
+        magnification.isEnabled = runtime.settings.ready && value.buttonStyle == .iconsOnly
         let behavior = section(tr("Behavior", "Поведение"))
+        behavior.addArrangedSubview(text(tr("Taskbar Grouping", "Группировка панели")))
+        let grouping = NSPopUpButton()
+        grouping.identifier = NSUserInterfaceItemIdentifier("taskbarGrouping")
+        let groupingLabels = [tr("By Process", "По процессу"), tr("By Application", "По приложению"), tr("By Window", "По окну")]
+        grouping.addItems(withTitles: groupingLabels)
+        grouping.selectItem(at: TaskbarGrouping.allCases.firstIndex(of: value.taskbarGrouping) ?? 0)
+        grouping.target = self; grouping.action = #selector(groupingChanged(_:))
+        grouping.isEnabled = runtime.settings.ready
+        behavior.addArrangedSubview(grouping)
+        behavior.addArrangedSubview(text(tr("Per-Application Grouping", "Группировка отдельных приложений")))
+        let groupingApps = Set(runtime.coordinator.pins.map { $0.pin.application } +
+            runtime.coordinator.snapshot.buttons.compactMap(\.application) + value.appGroupingPreferences.map(\.application))
+        for app in groupingApps.sorted(by: { $0.url.path < $1.url.path }) {
+            behavior.addArrangedSubview(text(app.url.deletingPathExtension().lastPathComponent))
+            let choice = NSPopUpButton()
+            choice.addItems(withTitles: [tr("Use global setting", "Общая настройка")] + groupingLabels)
+            for item in choice.itemArray { item.representedObject = app }
+            let mode = value.appGroupingPreferences.first { $0.application == app }?.mode
+            choice.selectItem(at: mode.flatMap { TaskbarGrouping.allCases.firstIndex(of: $0) }.map { $0 + 1 } ?? 0)
+            choice.target = self; choice.action = #selector(appGroupingChanged(_:))
+            choice.isEnabled = runtime.settings.ready
+            behavior.addArrangedSubview(choice)
+        }
+        behavior.addArrangedSubview(text(tr("By Window falls back to By Process when Accessibility is unavailable.", "Без Универсального доступа режим «По окну» использует представление по процессам.")))
         behavior.addArrangedSubview(text(tr("Shift-click always requests a new independent instance.", "Shift + клик всегда запрашивает новый независимый экземпляр.")))
         toggle(behavior, tr("Middle-click requests a new instance", "Средний клик запрашивает новый экземпляр"), value.middleClick) { [weak self] on in self?.runtime.settings.edit { $0.middleClick = on } }
         behavior.addArrangedSubview(text(tr("Click an instance to switch to it; click the active instance again to minimize its window. Window control requires Accessibility. Without it, the exact process is activated.", "Нажмите на экземпляр, чтобы переключиться на него; повторное нажатие на активный экземпляр свернёт его окно. Для управления окнами нужен Универсальный доступ. Без него активируется точный процесс.")))
@@ -171,6 +225,15 @@ import ServiceManagement
         behavior.addArrangedSubview(text(tr("Control+Option+arrows place the current window; U/I/J/K choose corners; D/F/G and E/R/T choose thirds; Enter maximizes; Shift+Up maximizes height; = and - resize; C centers; Delete restores. Requires Accessibility.", "Control+Option+стрелки размещают текущее окно; U/I/J/K выбирают углы; D/F/G и E/R/T — трети; Enter разворачивает; Shift+↑ растягивает по высоте; = и - меняют размер; C центрирует; Delete восстанавливает. Нужен Универсальный доступ.")))
         if let status = runtime.windowArrangementShortcuts.statusMessage { behavior.addArrangedSubview(text(status)) }
         let previews = section(tr("Window Previews", "Предпросмотр окон"))
+        previews.addArrangedSubview(text(tr("Preview Layout", "Вид предпросмотра")))
+        let layout = NSPopUpButton()
+        layout.identifier = NSUserInterfaceItemIdentifier("previewLayout")
+        layout.addItems(withTitles: [tr("Thumbnails", "Миниатюры"), tr("List", "Список"), tr("Automatic", "Автоматически")])
+        layout.selectItem(at: PreviewLayout.allCases.firstIndex(of: value.previewLayout) ?? 0)
+        layout.target = self; layout.action = #selector(previewLayoutChanged(_:))
+        layout.isEnabled = runtime.settings.ready
+        previews.addArrangedSubview(layout)
+        previews.addArrangedSubview(text(tr("Automatic opens a list for more than four windows. List never captures thumbnails.", "Автоматический режим открывает список при числе окон больше четырёх. В списке снимки не создаются.")))
         previews.addArrangedSubview(text(tr("Show window cards after hovering over a running instance for 450 ms.", "Показывать карточки окон спустя 450 мс наведения на запущенный экземпляр.")))
         let hover = NSPopUpButton()
         hover.identifier = NSUserInterfaceItemIdentifier("hoverPreviews")
@@ -226,6 +289,36 @@ import ServiceManagement
             }
             if let root = tabs.selectedTabViewItem?.view, let next = matching(root) { window?.makeFirstResponder(next) }
         }
+    }
+    @objc private func resourceIndicatorsChanged(_ sender: NSPopUpButton) {
+        guard ProcessResourceIndicators.allCases.indices.contains(sender.indexOfSelectedItem) else { return }
+        let mode = ProcessResourceIndicators.allCases[sender.indexOfSelectedItem]
+        runtime.settings.edit { $0.resourceIndicators = mode }
+    }
+    @objc private func previewLayoutChanged(_ sender: NSPopUpButton) {
+        guard PreviewLayout.allCases.indices.contains(sender.indexOfSelectedItem) else { return }
+        let layout = PreviewLayout.allCases[sender.indexOfSelectedItem]
+        runtime.settings.edit { $0.previewLayout = layout }
+    }
+    @objc private func groupingChanged(_ sender: NSPopUpButton) {
+        guard TaskbarGrouping.allCases.indices.contains(sender.indexOfSelectedItem) else { return }
+        let mode = TaskbarGrouping.allCases[sender.indexOfSelectedItem]
+        runtime.settings.edit { $0.taskbarGrouping = mode }
+    }
+    @objc private func appGroupingChanged(_ sender: NSPopUpButton) {
+        guard let app = sender.selectedItem?.representedObject as? AppDefinition else { return }
+        let index = sender.indexOfSelectedItem - 1
+        let mode = TaskbarGrouping.allCases.indices.contains(index) ? TaskbarGrouping.allCases[index] : nil
+        runtime.settings.edit { $0.setGroupingOverride(mode, for: app) }
+    }
+    @objc private func buttonStyleChanged(_ sender: NSPopUpButton) {
+        guard TaskbarButtonStyle.allCases.indices.contains(sender.indexOfSelectedItem) else { return }
+        let style = TaskbarButtonStyle.allCases[sender.indexOfSelectedItem]
+        runtime.settings.edit { $0.buttonStyle = style }
+    }
+    @objc private func buttonWidthChanged(_ sender: NSSlider) {
+        let width = sender.doubleValue.rounded()
+        runtime.settings.edit { $0.maximumButtonWidth = width }
     }
     @objc private func hoverChanged(_ sender: NSPopUpButton) {
         guard HoverPreviewMode.selectableCases.indices.contains(sender.indexOfSelectedItem) else { return }

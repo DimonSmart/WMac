@@ -64,6 +64,14 @@ func tr(_ en: String, _ ru: String) -> String {
     private var loading = Set<PanelIconSource>()
     private var windowTitles: [InstanceID: String] = [:]
     private var titleRequest: (InstanceID, Date)?
+    private var titleWindows: [InstanceID: WindowIdentity] = [:]
+    private var projectionTask: Task<Void, Never>?
+    private var projectionRequests: [InstanceID: Date] = [:]
+    private var projectionListeners: [InstanceID: UUID] = [:]
+    private let resourceSampler = ProcessResourceSampler()
+    private var resourceTask: Task<Void, Never>?
+    private var resourceReadings: [InstanceID: ProcessResourceReading] = [:]
+    private var currentResourceMode: ProcessResourceIndicators = .onDemand
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         if let index = CommandLine.arguments.firstIndex(of: "--updated-from-pid"),
@@ -106,6 +114,9 @@ func tr(_ en: String, _ ru: String) -> String {
         monitor.changed = { [weak self] values in
             guard let self else { return }
             coordinator.apply(values, active: monitor.activeInstance)
+            let live = Set(values.map(\.id))
+            resourceReadings = resourceReadings.filter { live.contains($0.key) }
+            Task { await resourceSampler.prune(live: live) }
         }
         coordinator.changed = { [weak self] _ in self?.render() }
         coordinator.discoveredLayout = { [weak self] in self?.pinMutations.synchronizeLayout() }
@@ -132,7 +143,10 @@ func tr(_ en: String, _ ru: String) -> String {
         windowArrangementShortcuts.notify = { [weak self] title, details in self?.notify(title, details) }
         settings.changed = { [weak self] in
             guard let self else { return }
+            coordinator.configureGrouping(settings.value)
+            configureResourceMonitoring()
             displays.reconcile()
+            render()
             previews.settingsChanged()
             if settings.ready { windowArrangementShortcuts.setEnabled(settings.value.windowArrangementShortcuts) }
             synchronizeDockVisibility()
@@ -164,10 +178,13 @@ func tr(_ en: String, _ ru: String) -> String {
         if CommandLine.arguments.contains("--settings") { showSettings() }
     }
     func render() {
+        refreshWindowProjection()
         let snapshot = coordinator.snapshot
-        let live = Set(snapshot.buttons.compactMap { $0.instance?.id })
+        let live = Set(monitor.snapshot.map(\.id))
         windowTitles = windowTitles.filter { live.contains($0.key) }
-        if accessibility.trusted, let active = snapshot.activeInstance,
+        titleWindows = titleWindows.filter { live.contains($0.key) }
+        if !accessibility.trusted { windowTitles.removeAll(); titleWindows.removeAll() }
+        if accessibility.trusted, settings.value.buttonStyle != .windowTitles, let active = snapshot.activeInstance,
            titleRequest?.0 != active || Date().timeIntervalSince(titleRequest?.1 ?? .distantPast) > 10 {
             titleRequest = (active, Date())
             Task {
@@ -193,16 +210,163 @@ func tr(_ en: String, _ ru: String) -> String {
         displays.render(coordinator.snapshot)
         previews.reconcile()
     }
+    private func windowInventoryIDs() -> Set<InstanceID> {
+        guard accessibility.trusted else { return [] }
+        return Set(monitor.snapshot.filter {
+            settings.value.buttonStyle == .windowTitles || settings.value.grouping(for: $0.definition) == .byWindow
+        }.map(\.id))
+    }
+    private func refreshWindowProjection() {
+        let desired = windowInventoryIDs()
+        let projected = Set(monitor.snapshot.filter { settings.value.grouping(for: $0.definition) == .byWindow }.map(\.id)).intersection(desired)
+        let removed = projectionListeners.filter { !desired.contains($0.key) }
+        for (id, token) in removed {
+            projectionListeners[id] = nil
+            Task { await accessibility.stopListening(id, token: token) }
+        }
+        projectionRequests = projectionRequests.filter { desired.contains($0.key) }
+        let filtered = coordinator.windowProjection.filter { projected.contains($0.key) }
+        if filtered != coordinator.windowProjection { coordinator.setWindowProjection(filtered) }
+        guard projectionTask == nil else { return }
+        let due = desired.filter { Date().timeIntervalSince(projectionRequests[$0] ?? .distantPast) >= 5 }
+        guard !due.isEmpty else { return }
+        for id in due { projectionRequests[id] = Date() }
+        projectionTask = Task { [weak self] in
+            guard let self else { return }
+            var results = coordinator.windowProjection
+            for id in due {
+                guard monitor.running(id) != nil else { results[id] = nil; continue }
+                if projectionListeners[id] == nil {
+                    let token = await accessibility.listen(id) { [weak self] in
+                        Task { @MainActor [weak self] in
+                            guard let self else { return }
+                            self.projectionRequests[id] = nil
+                            self.refreshWindowProjection()
+                        }
+                    }
+                    projectionListeners[id] = token
+                }
+                switch await accessibility.windows(for: id) {
+                case .windows(let windows, _):
+                    results[id] = windows
+                    let selected = windows.first(where: \.isFocused) ?? windows.first { $0.identity == titleWindows[id] } ?? windows.first
+                    windowTitles[id] = selected?.title
+                    titleWindows[id] = selected?.identity
+                case .unavailable:
+                    results[id] = nil
+                    windowTitles[id] = nil
+                    titleWindows[id] = nil
+                }
+            }
+            let current = windowInventoryIDs()
+            let currentProjected = Set(monitor.snapshot.filter { settings.value.grouping(for: $0.definition) == .byWindow }.map(\.id)).intersection(current)
+            coordinator.setWindowProjection(results.filter { currentProjected.contains($0.key) })
+            if !accessibility.trusted { windowTitles.removeAll(); titleWindows.removeAll() }
+            displays.render(coordinator.snapshot)
+            projectionTask = nil
+            refreshWindowProjection()
+        }
+    }
+    private func configureResourceMonitoring() {
+        let mode = settings.value.resourceIndicators
+        guard mode != currentResourceMode else { return }
+        currentResourceMode = mode
+        resourceTask?.cancel(); resourceTask = nil
+        resourceReadings.removeAll()
+        displays.updateResources()
+        guard mode == .alwaysVisible else { return }
+        resourceTask = Task { [weak self] in
+            while !Task.isCancelled {
+                guard let self, self.settings.value.resourceIndicators == .alwaysVisible else { return }
+                let ids = Set(self.monitor.snapshot.map(\.id))
+                let readings = await self.resourceSampler.sample(ids, live: ids)
+                guard !Task.isCancelled, self.settings.value.resourceIndicators == .alwaysVisible else { return }
+                let live = Set(self.monitor.snapshot.map(\.id))
+                self.resourceReadings = readings.filter { live.contains($0.key) }
+                self.displays.updateResources()
+                try? await Task.sleep(for: .seconds(2))
+            }
+        }
+    }
+
+    func resourceSummary(_ ids: [InstanceID]) -> ProcessResourceAggregate? {
+        guard settings.value.resourceIndicators == .alwaysVisible, !ids.isEmpty else { return nil }
+        return ProcessResourceAggregate.calculate(ids: ids, readings: resourceReadings)
+    }
+    private func cpuText(_ value: Double?) -> String {
+        value.map { String(format: "%.1f%%", $0) } ?? "—"
+    }
+    private func memoryText(_ value: UInt64?) -> String {
+        value.map { ByteCountFormatter.string(fromByteCount: Int64(clamping: $0), countStyle: .memory) } ?? "—"
+    }
+    func resourceHint(_ summary: ProcessResourceAggregate) -> String {
+        "CPU: " + cpuText(summary.cpuPercent) + " · " +
+            (summary.instanceCount > 1 ? tr("Sum RSS", "Сумма RSS") : "RSS") + ": " + memoryText(summary.rssBytes)
+    }
+    private func resourceStatus(_ value: ProcessResourceStatus) -> String {
+        switch value {
+        case .running: return tr("Running", "Запущен")
+        case .launching: return tr("Launching", "Запускается")
+        case .unavailable: return tr("Unavailable", "Недоступно")
+        }
+    }
+    private func uptimeText(_ value: TimeInterval?) -> String {
+        guard let value, value.isFinite, value >= 0 else { return "—" }
+        let seconds = Int(value)
+        return String(format: "%d:%02d:%02d", seconds / 3600, seconds / 60 % 60, seconds % 60)
+    }
+    private func showProcessInformation(_ capture: ButtonCapture) {
+        guard valid(capture), settings.value.resourceIndicators != .disabled else { return }
+        Task { [weak self] in
+            guard let self else { return }
+            let ids = Set(capture.memberIDs)
+            let live = Set(monitor.snapshot.map(\.id))
+            var readings = resourceReadings.filter { ids.contains($0.key) }
+            if readings.count != ids.count || readings.values.contains(where: { $0.cpuPercent == nil }) {
+                readings = await resourceSampler.sample(ids, live: live)
+                if readings.values.contains(where: { $0.cpuPercent == nil && $0.status != .unavailable }) {
+                    try? await Task.sleep(for: .milliseconds(500))
+                    guard valid(capture), settings.value.resourceIndicators != .disabled else { return }
+                    readings = await resourceSampler.sample(ids, live: Set(monitor.snapshot.map(\.id)))
+                }
+            }
+            guard valid(capture), settings.value.resourceIndicators != .disabled else { return }
+            let summary = ProcessResourceAggregate.calculate(ids: capture.memberIDs, readings: readings)
+            var details = ids.count > 1 ? resourceHint(summary) + "\n\n" : ""
+            for id in capture.memberIDs {
+                let reading = readings[id] ?? .unavailable
+                let instance = monitor.snapshot.first { $0.id == id }
+                let name = coordinator.instanceName(id) ?? instance?.name ?? tr("Instance", "Экземпляр")
+                details += "\(name) — PID \(id.pid)\nCPU: \(cpuText(reading.cpuPercent)) · RSS: \(memoryText(reading.rssBytes))\n"
+                details += tr("Uptime (h:mm:ss): ", "Время работы (ч:мм:сс): ") + uptimeText(reading.uptime) + " · " + resourceStatus(reading.status) + "\n\n"
+            }
+            details += tr("100% CPU = one logical core. RSS is resident memory, not unique physical memory or Memory Footprint.",
+                          "100% CPU = одно логическое ядро. RSS — резидентная память, не уникальная физическая память и не Memory Footprint.")
+            showInfo(tr("Process information", "Сведения о процессах"), details)
+        }
+    }
     func image(_ button: TaskbarButton) -> NSImage { PanelIconSource(button).flatMap { images[$0] } ?? PanelIcons.fallback }
     func windowTitle(_ id: InstanceID?) -> String? { id.flatMap { windowTitles[$0] } }
     func pendingCount(_ definition: AppDefinition?) -> Int { definition.flatMap { pending[$0] } ?? 0 }
     func valid(_ capture: ButtonCapture) -> Bool {
         guard capture.matches(coordinator.snapshot) else { return false }
-        return capture.instance.map { monitor.running($0) != nil } ?? true
+        return capture.memberIDs.allSatisfy { monitor.running($0) != nil }
     }
     func click(_ capture: ButtonCapture, new: Bool) {
         guard valid(capture) else { notify(tr("This instance is no longer available", "Экземпляр больше недоступен")); return }
-        if new || capture.instance == nil { launch(capture, independent: new); return }
+        if new || capture.memberIDs.isEmpty { launch(capture, independent: new); return }
+        if let window = capture.window {
+            Task {
+                guard valid(capture) else { return }
+                let result = await accessibility.select(window)
+                if result.outcome != .restored { notify(tr("Window unavailable", "Окно недоступно"), result.message) }
+            }
+            return
+        }
+        if capture.grouping == .byApplication {
+            Task { await chooseGroupedInstance(capture) }
+            return
+        }
         guard let id = capture.instance else { return }
         let wasActive = coordinator.snapshot.activeInstance == id
             && NSWorkspace.shared.frontmostApplication?.processIdentifier == id.pid
@@ -215,6 +379,56 @@ func tr(_ en: String, _ ru: String) -> String {
                 notify(tr("Window control limited — process switching remains available", "Управление окнами ограничено — переключение процесса доступно"), result.message)
                 explainPermission()
             }
+        }
+    }
+    private struct GroupSelection {
+        let capture: ButtonCapture
+        let instance: InstanceID
+        let window: WindowReference?
+    }
+    private func chooseGroupedInstance(_ capture: ButtonCapture) async {
+        var windows: [InstanceID: [WindowReference]] = [:]
+        if accessibility.trusted {
+            for id in capture.memberIDs {
+                if case .windows(let values, _) = await accessibility.windows(for: id) { windows[id] = values }
+            }
+        }
+        guard valid(capture) else { return }
+        if capture.memberIDs.count == 1, let id = capture.memberIDs.first, (windows[id]?.count ?? 0) <= 1 {
+            if let window = windows[id]?.first {
+                let result = await accessibility.select(window)
+                if result.outcome != .restored { notify(tr("Window unavailable", "Окно недоступно"), result.message) }
+            } else {
+                let result = await accessibility.switchTo(id)
+                if result.outcome == .noManageableWindows { await requestReopen(capture, instance: id) }
+            }
+            return
+        }
+        let menu = NSMenu()
+        for id in capture.memberIDs {
+            let instance = monitor.snapshot.first { $0.id == id }
+            let name = coordinator.instanceName(id) ?? instance?.name ?? tr("Instance", "Экземпляр")
+            let item = NSMenuItem(title: "\(name) — PID \(id.pid)", action: #selector(groupSelection(_:)), keyEquivalent: "")
+            item.target = self; item.representedObject = GroupSelection(capture: capture, instance: id, window: nil)
+            menu.addItem(item)
+            for window in windows[id] ?? [] {
+                let entry = NSMenuItem(title: "    " + window.title, action: #selector(groupSelection(_:)), keyEquivalent: "")
+                entry.target = self; entry.representedObject = GroupSelection(capture: capture, instance: id, window: window)
+                menu.addItem(entry)
+            }
+        }
+        let anchor = displays.anchor(for: capture)
+        menu.popUp(positioning: nil, at: anchor.map { NSPoint(x: 0, y: $0.bounds.maxY) } ?? NSEvent.mouseLocation, in: anchor)
+    }
+    @objc private func groupSelection(_ sender: NSMenuItem) {
+        guard let value = sender.representedObject as? GroupSelection, valid(value.capture),
+              value.capture.memberIDs.contains(value.instance) else { return }
+        Task {
+            guard valid(value.capture) else { return }
+            let result: WindowActionResult
+            if let window = value.window { result = await accessibility.select(window) }
+            else { result = await accessibility.switchTo(value.instance) }
+            if result.outcome == .unavailable { notify(tr("Window unavailable", "Окно недоступно"), result.message) }
         }
     }
     private func requestReopen(_ capture: ButtonCapture, instance: InstanceID) async {
@@ -554,17 +768,44 @@ func tr(_ en: String, _ ru: String) -> String {
             menu.addItem(item)
         }
         func separator() { menu.addItem(.separator()) }
-        action(capture.instance == nil ? "Open" : "Switch", capture.instance == nil ? "Открыть" : "Переключиться", "switch")
+        action(capture.memberIDs.isEmpty ? "Open" : "Switch", capture.memberIDs.isEmpty ? "Открыть" : "Переключиться", "switch")
         action("New instance", "Новый экземпляр", "new")
-        if capture.instance != nil {
+        if !capture.memberIDs.isEmpty {
             action("Windows…", "Окна…", "preview")
+            action("Process information…", "Сведения о процессах…", "resources",
+                   enabled: settings.value.resourceIndicators != .disabled)
+        }
+        if capture.instance != nil {
+            action("Rename instance…", "Переименовать экземпляр…", "renameInstance")
+            action("Reset instance name", "Сбросить имя экземпляра", "resetInstanceName",
+                   enabled: capture.instance.flatMap { coordinator.instanceName($0) } != nil)
             separator()
             action("Hide", "Скрыть", "hide")
             action("Terminate this instance", "Завершить этот экземпляр", "terminate")
             action("Force terminate…", "Завершить принудительно…", "force")
+        } else if capture.memberIDs.count > 1 {
+            for id in capture.memberIDs {
+                let name = coordinator.instanceName(id) ?? tr("Instance", "Экземпляр")
+                let item = NSMenuItem(title: "\(name) — PID \(id.pid)", action: nil, keyEquivalent: "")
+                let submenu = NSMenu()
+                for (title, command) in [
+                    (tr("Rename instance…", "Переименовать экземпляр…"), "renameInstance"),
+                    (tr("Reset instance name", "Сбросить имя экземпляра"), "resetInstanceName"),
+                    (tr("Hide", "Скрыть"), "hide"),
+                    (tr("Terminate this instance", "Завершить этот экземпляр"), "terminate"),
+                    (tr("Force terminate…", "Завершить принудительно…"), "force")
+                ] {
+                    let child = NSMenuItem(title: title, action: #selector(groupedInstanceAction(_:)), keyEquivalent: "")
+                    child.target = self
+                    child.representedObject = GroupedInstanceCommand(capture: capture, id: id, action: command)
+                    submenu.addItem(child)
+                }
+                item.submenu = submenu
+                menu.addItem(item)
+            }
         }
         separator()
-        if case .pin(let id) = capture.button {
+        if let id = capture.pinID {
             let pin = coordinator.pins.first(where: { $0.pin.id == id })
             action("Remember window position", "Запомнить положение окна", "rememberPlacement",
                    enabled: capture.instance != nil)
@@ -575,7 +816,14 @@ func tr(_ en: String, _ ru: String) -> String {
             if pin?.availability == .missing {
                 action("Application not found — choose replacement…", "Приложение не найдено — выбрать новый путь…", "relink")
             }
-        } else if capture.application != nil { action("Pin", "Закрепить", "pin") }
+        } else if let app = capture.application, !coordinator.pins.contains(where: { $0.pin.application == app }) { action("Pin", "Закрепить", "pin") }
+        if capture.application != nil {
+            separator()
+            action("Grouping: Use global setting", "Группировка: общая настройка", "groupGlobal")
+            action("Grouping: By Application", "Группировка: по приложению", "groupApplication")
+            action("Grouping: By Process", "Группировка: по процессу", "groupProcess")
+            action("Grouping: By Window", "Группировка: по окну", "groupWindow")
+        }
         if let index = coordinator.snapshot.buttons.firstIndex(where: { $0.id == capture.button }) {
             if index > 0 { action("Move left", "Переместить влево", "reorderLeft") }
             if index + 1 < coordinator.snapshot.buttons.count { action("Move right", "Переместить вправо", "reorderRight") }
@@ -583,6 +831,47 @@ func tr(_ en: String, _ ru: String) -> String {
         separator()
         action("Reveal in Finder", "Показать в Finder", "reveal")
         return menu
+    }
+    private struct GroupedInstanceCommand {
+        let capture: ButtonCapture
+        let id: InstanceID
+        let action: String
+    }
+    @objc private func groupedInstanceAction(_ sender: NSMenuItem) {
+        guard let command = sender.representedObject as? GroupedInstanceCommand,
+              valid(command.capture), command.capture.memberIDs.contains(command.id),
+              monitor.running(command.id) != nil else { return }
+        instanceAction(command.action, id: command.id, capture: command.capture)
+    }
+    private func instanceAction(_ action: String, id: InstanceID, capture: ButtonCapture) {
+        guard valid(capture), capture.memberIDs.contains(id), monitor.running(id) != nil else { return }
+        switch action {
+        case "renameInstance":
+            let alert = NSAlert()
+            alert.messageText = tr("Rename instance", "Переименовать экземпляр")
+            let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 280, height: 24))
+            field.stringValue = coordinator.instanceName(id) ?? ""
+            alert.accessoryView = field
+            alert.addButton(withTitle: tr("Save", "Сохранить"))
+            alert.addButton(withTitle: tr("Cancel", "Отмена"))
+            alert.window.initialFirstResponder = field
+            NSApp.activate()
+            if alert.runModal() == .alertFirstButtonReturn, valid(capture), monitor.running(id) != nil {
+                coordinator.renameInstance(id, to: field.stringValue)
+            }
+        case "resetInstanceName": coordinator.renameInstance(id, to: nil)
+        case "hide": _ = monitor.running(id)?.hide(); previews.close()
+        case "terminate": _ = monitor.terminate(id); previews.close()
+        case "force":
+            let alert = NSAlert()
+            alert.messageText = tr("Force terminate this instance?", "Принудительно завершить этот экземпляр?")
+            alert.informativeText = tr("Unsaved work may be lost. PID: ", "Несохранённые данные могут быть потеряны. PID: ") + id.pid.description
+            alert.addButton(withTitle: tr("Cancel", "Отмена"))
+            alert.addButton(withTitle: tr("Force terminate", "Завершить"))
+            NSApp.activate()
+            if alert.runModal() == .alertSecondButtonReturn, valid(capture) { _ = monitor.running(id)?.forceTerminate() }
+        default: break
+        }
     }
     @objc private func menuAction(_ sender: NSMenuItem) {
         guard let command = sender.representedObject as? MenuCommand, valid(command.capture) else { notify(tr("Stale action rejected", "Устаревшее действие отклонено")); return }
@@ -609,15 +898,18 @@ func tr(_ en: String, _ ru: String) -> String {
                 pinMutations.submit(.placement(capture, saved))
             }
         case "forgetPlacement": pinMutations.submit(.placement(capture, nil))
+        case "resources": showProcessInformation(capture)
+        case "groupGlobal", "groupApplication", "groupProcess", "groupWindow":
+            if let app = capture.application {
+                let mode: TaskbarGrouping? = command.action == "groupApplication" ? .byApplication :
+                    (command.action == "groupProcess" ? .byProcess : (command.action == "groupWindow" ? .byWindow : nil))
+                settings.edit { $0.setGroupingOverride(mode, for: app) }
+            }
+        case "renameInstance", "resetInstanceName", "hide", "terminate", "force":
+            if let id = capture.instance { instanceAction(command.action, id: id, capture: capture) }
         case "switch": click(capture, new: false)
         case "new": click(capture, new: true)
         case "preview": previews.openExplicit(capture)
-        case "hide": if let id = capture.instance { _ = monitor.running(id)?.hide(); previews.close() }
-        case "terminate": if let id = capture.instance { _ = monitor.terminate(id); previews.close() }
-        case "force":
-            let alert = NSAlert(); alert.messageText = tr("Force terminate this instance?", "Принудительно завершить этот экземпляр?"); alert.informativeText = tr("Unsaved work may be lost. PID: ", "Несохранённые данные могут быть потеряны. PID: ") + (capture.instance?.pid.description ?? "")
-            alert.addButton(withTitle: tr("Cancel", "Отмена")); alert.addButton(withTitle: tr("Force terminate", "Завершить")); NSApp.activate()
-            if alert.runModal() == .alertSecondButtonReturn, valid(capture), let id = capture.instance { _ = monitor.running(id)?.forceTerminate() }
         case "reveal": if let url = capture.application?.url { NSWorkspace.shared.activateFileViewerSelecting([url]) }
         default: break
         }
@@ -638,5 +930,5 @@ func tr(_ en: String, _ ru: String) -> String {
         return .terminateLater
     }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
-    func applicationWillTerminate(_ notification: Notification) { previews.close(); dockVisibility.restore(); clock?.invalidate(); monitor.stop(); displays.close(); for token in tokens { NotificationCenter.default.removeObserver(token) } }
+    func applicationWillTerminate(_ notification: Notification) { resourceTask?.cancel(); projectionTask?.cancel(); previews.close(); dockVisibility.restore(); clock?.invalidate(); monitor.stop(); displays.close(); for token in tokens { NotificationCenter.default.removeObserver(token) } }
 }

@@ -12,8 +12,40 @@ struct AppPreviewPreference: Codable, Equatable, Sendable {
     var application: AppDefinition
     var mode: AppHoverPreviewMode
 }
+enum TaskbarButtonStyle: String, Codable, CaseIterable, Sendable {
+    case iconsOnly, instanceNumbers, applicationNames, windowTitles
+}
+
+enum ProcessResourceIndicators: String, Codable, CaseIterable, Sendable {
+    case disabled, onDemand, alwaysVisible
+}
+enum PreviewLayout: String, Codable, CaseIterable, Sendable {
+    case thumbnails, list, automatic
+    func usesList(windowCount: Int) -> Bool { self == .list || (self == .automatic && windowCount > 4) }
+}
+enum TaskbarGrouping: String, Codable, CaseIterable, Sendable {
+    case byProcess, byApplication, byWindow
+}
+struct AppGroupingPreference: Codable, Equatable, Sendable {
+    let application: AppDefinition
+    let mode: TaskbarGrouping
+}
 struct WMacSettings: Codable, Equatable, Sendable {
     enum Theme: String, Codable, CaseIterable, Sendable { case system, light, dark }
+    var resourceIndicators: ProcessResourceIndicators = .onDemand
+    var previewLayout: PreviewLayout = .thumbnails
+    var taskbarGrouping: TaskbarGrouping = .byProcess
+    var appGroupingPreferences: [AppGroupingPreference] = []
+    func grouping(for app: AppDefinition?) -> TaskbarGrouping {
+        app.flatMap { definition in appGroupingPreferences.first { $0.application == definition }?.mode } ?? taskbarGrouping
+    }
+    mutating func setGroupingOverride(_ mode: TaskbarGrouping?, for app: AppDefinition) {
+        appGroupingPreferences.removeAll { $0.application == app }
+        if let mode { appGroupingPreferences.append(.init(application: app, mode: mode)) }
+    }
+    var buttonStyle: TaskbarButtonStyle = .iconsOnly
+    var maximumButtonWidth: Double = 180
+    var magnificationEnabled: Bool { magnification > 0 && buttonStyle == .iconsOnly }
     var allDisplays = true
     var height: Double = 52
     /// Zero disables magnification; positive values are absolute points.
@@ -49,11 +81,17 @@ struct WMacSettings: Codable, Equatable, Sendable {
 
     init() {}
     enum CodingKeys: String, CodingKey {
-        case allDisplays, height, magnification, opacity, theme, middleClick, dockGuidanceSeen, hideSystemDock, hoverPreviews, showWindowThumbnails, appPreviewPreferences, windowArrangementShortcuts, reserveTaskbarSpace
+        case resourceIndicators, previewLayout, taskbarGrouping, appGroupingPreferences, buttonStyle, maximumButtonWidth, allDisplays, height, magnification, opacity, theme, middleClick, dockGuidanceSeen, hideSystemDock, hoverPreviews, showWindowThumbnails, appPreviewPreferences, windowArrangementShortcuts, reserveTaskbarSpace
     }
     init(from decoder: Decoder) throws {
         self.init()
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        resourceIndicators = try c.decodeIfPresent(ProcessResourceIndicators.self, forKey: .resourceIndicators) ?? .onDemand
+        previewLayout = try c.decodeIfPresent(PreviewLayout.self, forKey: .previewLayout) ?? .thumbnails
+        taskbarGrouping = try c.decodeIfPresent(TaskbarGrouping.self, forKey: .taskbarGrouping) ?? .byProcess
+        appGroupingPreferences = try c.decodeIfPresent([AppGroupingPreference].self, forKey: .appGroupingPreferences) ?? []
+        buttonStyle = try c.decodeIfPresent(TaskbarButtonStyle.self, forKey: .buttonStyle) ?? .iconsOnly
+        maximumButtonWidth = try c.decodeIfPresent(Double.self, forKey: .maximumButtonWidth) ?? 180
         allDisplays = try c.decodeIfPresent(Bool.self, forKey: .allDisplays) ?? allDisplays
         height = try c.decodeIfPresent(Double.self, forKey: .height) ?? height
         magnification = try c.decodeIfPresent(Double.self, forKey: .magnification) ?? 0
@@ -69,7 +107,10 @@ struct WMacSettings: Codable, Equatable, Sendable {
         reserveTaskbarSpace = try c.decodeIfPresent(Bool.self, forKey: .reserveTaskbarSpace) ?? false
     }
     func validated() throws -> Self {
-        guard magnification.isFinite, (magnification == 0 || (29...128).contains(magnification)),
+        guard Set(appGroupingPreferences.map(\.application)).count == appGroupingPreferences.count,
+              appGroupingPreferences.allSatisfy({ $0.application.url.isFileURL && !$0.application.bundleID.isEmpty }),
+              maximumButtonWidth.isFinite, (80...320).contains(maximumButtonWidth),
+              magnification.isFinite, (magnification == 0 || (29...128).contains(magnification)),
               height.isFinite, (40...64).contains(height), opacity.isFinite, (0.35...1).contains(opacity),
               appPreviewPreferences.allSatisfy({ $0.application.url.isFileURL && !$0.application.bundleID.isEmpty }),
               Set(appPreviewPreferences.map(\.application)).count == appPreviewPreferences.count else { throw SettingsError.invalid }
