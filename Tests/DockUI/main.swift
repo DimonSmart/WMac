@@ -15,7 +15,7 @@ import AppKit
         let reference = WindowReference(
             id: UUID(), instance: InstanceID(pid: 301, startDate: Date(timeIntervalSince1970: 1234)),
             title: "Preview geometry fixture", isMinimized: false, isFocused: true,
-            canMinimize: true, frame: CGRect(x: 0, y: 0, width: 1200, height: 800), lifecycle: 1)
+            canMinimize: true, frame: CGRect(x: 0, y: 0, width: 1200, height: 800), lifecycle: 1, canClose: true)
         func descendants(_ view: NSView) -> [NSView] {
             view.subviews.flatMap { [$0] + descendants($0) }
         }
@@ -61,8 +61,10 @@ import AppKit
                   "\(mode): asynchronous image replacement preserves alignment")
             card.clearImage()
             check(rect(picture) == rect(overlay), "\(mode): placeholder preserves alignment")
-            var minimized = reference
-            minimized.isMinimized = true
+            let minimized = WindowReference(
+                id: reference.id, instance: reference.instance, title: reference.title,
+                isMinimized: true, isFocused: false, canMinimize: true,
+                frame: reference.frame, lifecycle: reference.lifecycle, canClose: true)
             card.update(minimized)
             check(!overlay.enabled && hit(center) === card.focusTarget,
                   "\(mode): disabled selector does not swallow window selection")
