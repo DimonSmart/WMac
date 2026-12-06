@@ -490,7 +490,7 @@ private final class WindowPreviewPanel: NSPanel {
 }
 
 @MainActor
-private final class WindowPositionOverlay: NSView {
+final class WindowPositionOverlay: NSView {
     var onArrange: ((WindowArrangement) -> Void)?
     var enabled = true {
         didSet { if !enabled { selected = nil; pressed = nil }; needsDisplay = true }
@@ -561,9 +561,20 @@ private final class WindowPositionOverlay: NSView {
 }
 
 @MainActor
-private final class WindowPreviewCard: NSView {
+private final class WindowPreviewContent: NSView {
+    // The full-card selection button handles clicks on noninteractive decorations.
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        guard let overlay = super.hitTest(point) as? WindowPositionOverlay, overlay.enabled else { return nil }
+        return overlay
+    }
+}
+
+@MainActor
+final class WindowPreviewCard: NSView {
     private(set) var windowReference: WindowReference
     private let selectControl = NSButton(frame: .zero)
+    private let previewContent = WindowPreviewContent(frame: .zero)
+    private let thumbnail = NSView(frame: .zero)
     private let picture = NSImageView()
     private let placement = WindowPositionOverlay(frame: .zero)
     private let titleField = NSTextField(labelWithString: "")
@@ -574,7 +585,7 @@ private final class WindowPreviewCard: NSView {
     private let moreControl = NSButton(frame: .zero)
     private let showInstance: Bool
     private let listMode: Bool
-    var operation: ((WindowReference, PreviewWindowOperation) -> Void)?
+    fileprivate var operation: ((WindowReference, PreviewWindowOperation) -> Void)?
     var menuTracking: ((Bool) -> Void)?
     var choose: ((WindowReference) -> Void)?
     var closeWindow: ((WindowReference) -> Void)?
@@ -594,7 +605,16 @@ private final class WindowPreviewCard: NSView {
         selectControl.action = #selector(pick)
         selectControl.setAccessibilityRole(.button)
         addSubview(selectControl)
-        picture.frame = NSRect(x: 6, y: 58, width: 220, height: 126)
+        // NSButton and NSView do not necessarily share the same vertical coordinate system.
+        // Keep visual content out of the button and give the image and selector one viewport.
+        previewContent.frame = bounds
+        previewContent.autoresizingMask = [.width, .height]
+        addSubview(previewContent)
+        thumbnail.frame = listMode ? NSRect(x: 264, y: 6, width: 108, height: 60) :
+            NSRect(x: 6, y: 58, width: 220, height: 126)
+        previewContent.addSubview(thumbnail)
+        picture.frame = thumbnail.bounds
+        picture.autoresizingMask = [.width, .height]
         picture.image = NSImage(systemSymbolName: "macwindow", accessibilityDescription: nil)
         picture.imageScaling = .scaleProportionallyUpOrDown
         picture.toolTip = tr("Thumbnail unavailable", "Миниатюра недоступна")
@@ -605,13 +625,16 @@ private final class WindowPreviewCard: NSView {
         stateField.font = .systemFont(ofSize: 11)
         stateField.textColor = .secondaryLabelColor
         stateField.stringValue = reference.isMinimized ? tr("Minimized", "Свёрнуто") : (reference.isFocused ? tr("Active", "Активно") : "")
-        for view in [picture, titleField, stateField] { selectControl.addSubview(view) }
-        placement.frame = picture.frame
+        thumbnail.addSubview(picture)
+        previewContent.addSubview(titleField)
+        previewContent.addSubview(stateField)
+        placement.frame = thumbnail.bounds
+        placement.autoresizingMask = [.width, .height]
         placement.onArrange = { [weak self] value in
             guard let self else { return }
             self.operation?(self.windowReference, .arrange(value))
         }
-        addSubview(placement)
+        thumbnail.addSubview(placement)
         closeControl.frame = NSRect(x: 198, y: 4, width: 26, height: 26)
         closeControl.image = NSImage(systemSymbolName: "xmark", accessibilityDescription: nil)
         closeControl.imagePosition = .imageOnly
@@ -642,8 +665,6 @@ private final class WindowPreviewCard: NSView {
             addSubview(control)
         }
         if listMode {
-            picture.frame = NSRect(x: 264, y: 6, width: 108, height: 60)
-            placement.frame = picture.frame
             titleField.frame = NSRect(x: 8, y: 39, width: 248, height: 20)
             stateField.frame = NSRect(x: 8, y: 14, width: 248, height: 17)
             closeControl.frame = NSRect(x: 468, y: 23, width: 26, height: 26)

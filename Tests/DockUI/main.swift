@@ -11,7 +11,72 @@ import AppKit
     func applicationDidFinishLaunching(_ notification: Notification) {
         Task { await run() }
     }
+    func checkPreviewGeometry() {
+        let reference = WindowReference(
+            id: UUID(), instance: InstanceID(pid: 301, startDate: Date(timeIntervalSince1970: 1234)),
+            title: "Preview geometry fixture", isMinimized: false, isFocused: true,
+            canMinimize: true, frame: CGRect(x: 0, y: 0, width: 1200, height: 800), lifecycle: 1, canClose: true)
+        func descendants(_ view: NSView) -> [NSView] {
+            view.subviews.flatMap { [$0] + descendants($0) }
+        }
+        let host = NSView(frame: NSRect(x: 0, y: 0, width: 600, height: 300))
+        for listMode in [false, true] {
+            let mode = listMode ? "list" : "thumbnail"
+            let card = WindowPreviewCard(reference, showInstance: false, listMode: listMode)
+            card.setFrameOrigin(NSPoint(x: 13, y: 23))
+            host.addSubview(card)
+            defer { card.removeFromSuperview() }
+            card.layoutSubtreeIfNeeded()
+            let views = descendants(card)
+            guard let picture = views.compactMap({ $0 as? NSImageView }).first,
+                  let overlay = views.compactMap({ $0 as? WindowPositionOverlay }).first else {
+                check(false, "\(mode): image and selector exist")
+                continue
+            }
+            func rect(_ view: NSView) -> NSRect { view.convert(view.bounds, to: card) }
+            let expected = listMode ? NSRect(x: 264, y: 6, width: 108, height: 60) :
+                NSRect(x: 6, y: 58, width: 220, height: 126)
+            check(rect(picture) == expected && rect(overlay) == expected,
+                  "\(mode): selector and image occupy the same card coordinates")
+            check(picture.superview === overlay.superview,
+                  "\(mode): image and selector share a viewport")
+            let labels = views.compactMap { $0 as? NSTextField }
+            check(labels.count == 2 && labels.allSatisfy { !rect($0).intersects(rect(overlay)) },
+                  "\(mode): title and active state stay outside selector")
+            let buttons = views.compactMap { $0 as? NSButton }.filter { $0 !== card.focusTarget && !$0.isHidden }
+            check(buttons.allSatisfy { !rect($0).intersects(rect(overlay)) },
+                  "\(mode): window action buttons stay outside selector")
+            func hit(_ point: NSPoint) -> NSView? {
+                card.hitTest(card.convert(point, to: host))
+            }
+            let center = NSPoint(x: expected.midX, y: expected.midY)
+            check(hit(center) === overlay, "\(mode): thumbnail receives placement clicks")
+            if let title = labels.first(where: { $0.stringValue == reference.title }) {
+                let frame = rect(title)
+                check(hit(NSPoint(x: frame.midX, y: frame.midY)) === card.focusTarget,
+                      "\(mode): clicking the title still selects the window")
+            } else { check(false, "\(mode): title exists") }
+            card.show(NSImage(size: NSSize(width: 1200, height: 800)), cached: false)
+            check(rect(picture) == expected && rect(overlay) == expected,
+                  "\(mode): asynchronous image replacement preserves alignment")
+            card.clearImage()
+            check(rect(picture) == rect(overlay), "\(mode): placeholder preserves alignment")
+            let minimized = WindowReference(
+                id: reference.id, instance: reference.instance, title: reference.title,
+                isMinimized: true, isFocused: false, canMinimize: true,
+                frame: reference.frame, lifecycle: reference.lifecycle, canClose: true)
+            card.update(minimized)
+            check(!overlay.enabled && hit(center) === card.focusTarget,
+                  "\(mode): disabled selector does not swallow window selection")
+        }
+    }
+
     func run() async {
+        checkPreviewGeometry()
+        if CommandLine.arguments.contains("--preview-geometry-only") {
+            print("DOCK UI PREVIEW GEOMETRY RESULT failures=\(failures)")
+            exit(failures == 0 ? 0 : 1)
+        }
         do {
             let directory = FileManager.default.temporaryDirectory.appendingPathComponent("WMacDockUI-\(UUID())")
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
