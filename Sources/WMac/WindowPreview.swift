@@ -561,11 +561,40 @@ private final class WindowPositionOverlay: NSView {
 }
 
 @MainActor
+private final class WindowThumbnailSurface: NSView {
+    let picture = NSImageView(frame: .zero)
+    let placement = WindowPositionOverlay(frame: .zero)
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        wantsLayer = true
+        layer?.backgroundColor = NSColor.gray.withAlphaComponent(0.25).cgColor
+        layer?.cornerRadius = 5
+        layer?.masksToBounds = true
+        picture.imageScaling = .scaleProportionallyUpOrDown
+        for view in [picture as NSView, placement] {
+            view.frame = bounds
+            view.autoresizingMask = [.width, .height]
+            addSubview(view)
+        }
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        // With placement disabled, let the underlying selection button activate the window.
+        guard placement.enabled else { return nil }
+        return super.hitTest(point)
+    }
+}
+
+@MainActor
 private final class WindowPreviewCard: NSView {
     private(set) var windowReference: WindowReference
     private let selectControl = NSButton(frame: .zero)
-    private let picture = NSImageView()
-    private let placement = WindowPositionOverlay(frame: .zero)
+    private let preview: WindowThumbnailSurface
+    private var picture: NSImageView { preview.picture }
+    private var placement: WindowPositionOverlay { preview.placement }
     private let titleField = NSTextField(labelWithString: "")
     private let stateField = NSTextField(labelWithString: "")
     private let closeControl = NSButton(frame: .zero)
@@ -582,6 +611,9 @@ private final class WindowPreviewCard: NSView {
     init(_ reference: WindowReference, showInstance: Bool, listMode: Bool) {
         self.showInstance = showInstance; self.listMode = listMode
         windowReference = reference
+        preview = WindowThumbnailSurface(frame: listMode
+            ? NSRect(x: 264, y: 6, width: 108, height: 60)
+            : NSRect(x: 6, y: 58, width: 220, height: 126))
         super.init(frame: NSRect(x: 0, y: 0, width: listMode ? 500 : 232, height: listMode ? 72 : 190))
         wantsLayer = true
         layer?.cornerRadius = 8
@@ -594,24 +626,19 @@ private final class WindowPreviewCard: NSView {
         selectControl.action = #selector(pick)
         selectControl.setAccessibilityRole(.button)
         addSubview(selectControl)
-        picture.frame = NSRect(x: 6, y: 58, width: 220, height: 126)
-        picture.image = NSImage(systemSymbolName: "macwindow", accessibilityDescription: nil)
-        picture.imageScaling = .scaleProportionallyUpOrDown
-        picture.toolTip = tr("Thumbnail unavailable", "Миниатюра недоступна")
-        titleField.frame = NSRect(x: 8, y: 34, width: 216, height: 20)
+        titleField.frame = selectControl.convert(NSRect(x: 8, y: 34, width: 216, height: 20), from: self)
         titleField.lineBreakMode = .byTruncatingTail
         titleField.stringValue = reference.title + (showInstance ? " — PID \(reference.instance.pid)" : "")
-        stateField.frame = NSRect(x: 8, y: 9, width: 105, height: 17)
+        stateField.frame = selectControl.convert(NSRect(x: 8, y: 9, width: 105, height: 17), from: self)
         stateField.font = .systemFont(ofSize: 11)
         stateField.textColor = .secondaryLabelColor
         stateField.stringValue = reference.isMinimized ? tr("Minimized", "Свёрнуто") : (reference.isFocused ? tr("Active", "Активно") : "")
-        for view in [picture, titleField, stateField] { selectControl.addSubview(view) }
-        placement.frame = picture.frame
+        for view in [titleField, stateField] { selectControl.addSubview(view) }
+        addSubview(preview)
         placement.onArrange = { [weak self] value in
             guard let self else { return }
             self.operation?(self.windowReference, .arrange(value))
         }
-        addSubview(placement)
         closeControl.frame = NSRect(x: 198, y: 4, width: 26, height: 26)
         closeControl.image = NSImage(systemSymbolName: "xmark", accessibilityDescription: nil)
         closeControl.imagePosition = .imageOnly
@@ -642,10 +669,8 @@ private final class WindowPreviewCard: NSView {
             addSubview(control)
         }
         if listMode {
-            picture.frame = NSRect(x: 264, y: 6, width: 108, height: 60)
-            placement.frame = picture.frame
-            titleField.frame = NSRect(x: 8, y: 39, width: 248, height: 20)
-            stateField.frame = NSRect(x: 8, y: 14, width: 248, height: 17)
+            titleField.frame = selectControl.convert(NSRect(x: 8, y: 39, width: 248, height: 20), from: self)
+            stateField.frame = selectControl.convert(NSRect(x: 8, y: 14, width: 248, height: 17), from: self)
             closeControl.frame = NSRect(x: 468, y: 23, width: 26, height: 26)
         }
         let y = closeControl.frame.minY
@@ -718,8 +743,8 @@ private final class WindowPreviewCard: NSView {
         updateControls(reference)
     }
     func clearImage() {
-        picture.image = NSImage(systemSymbolName: "macwindow", accessibilityDescription: nil)
-        picture.toolTip = tr("Thumbnail unavailable", "Миниатюра недоступна")
+        picture.image = nil
+        picture.toolTip = nil
         stateField.stringValue = windowReference.isMinimized ? tr("Minimized", "Свёрнуто") : (windowReference.isFocused ? tr("Active", "Активно") : "")
     }
     func show(_ image: NSImage, cached: Bool) {
@@ -904,7 +929,7 @@ private final class WindowPreviewView: NSView {
     }
     func setEnumerationIncomplete(_ incomplete: Bool) {
         info.stringValue = incomplete
-            ? tr("Some windows are unavailable; thumbnails are withheld.", "Часть окон недоступна; миниатюры временно скрыты.")
+            ? tr("Window list is incomplete.", "Список окон неполный.")
             : (cards.isEmpty ? tr("No manageable windows", "Нет управляемых окон") : "")
     }
     func update(window reference: WindowReference, image: NSImage, cached: Bool) {
