@@ -34,8 +34,8 @@ import AppKit
                 continue
             }
             func rect(_ view: NSView) -> NSRect { view.convert(view.bounds, to: card) }
-            let expected = listMode ? NSRect(x: 264, y: 6, width: 108, height: 60) :
-                NSRect(x: 6, y: 58, width: 220, height: 126)
+            let expected = listMode ? NSRect(x: 390, y: 6, width: 108, height: 60) :
+                NSRect(x: 6, y: 50, width: 244, height: 140)
             check(rect(picture) == expected && rect(overlay) == expected,
                   "\(mode): selector and image occupy the same card coordinates")
             check(picture.superview === overlay.superview,
@@ -44,8 +44,7 @@ import AppKit
             check(labels.count == 2 && labels.allSatisfy { !rect($0).intersects(rect(overlay)) },
                   "\(mode): title and active state stay outside selector")
             let buttons = views.compactMap { $0 as? NSButton }.filter { $0 !== card.focusTarget && !$0.isHidden }
-            check(buttons.allSatisfy { !rect($0).intersects(rect(overlay)) },
-                  "\(mode): window action buttons stay outside selector")
+            check(buttons.isEmpty, "\(mode): no separate window action buttons")
             func hit(_ point: NSPoint) -> NSView? {
                 card.hitTest(card.convert(point, to: host))
             }
@@ -71,8 +70,60 @@ import AppKit
         }
     }
 
+    func checkPreviewLayout() {
+        let reference = WindowReference(
+            id: UUID(), instance: InstanceID(pid: 301, startDate: Date(timeIntervalSince1970: 1234)),
+            title: "Preview layout fixture", isMinimized: false, isFocused: true,
+            canMinimize: true, frame: CGRect(x: 0, y: 0, width: 1200, height: 800), lifecycle: 1, canClose: true)
+        let resources = ProcessResourceAggregate(cpuPercent: 0, rssBytes: 261_700_000, instanceCount: 1)
+        for listMode in [false, true] {
+            for style in [ResourceCardStyle.compact, .structured] {
+                let view = WindowPreviewView(name: "Fixture", windows: [reference], information: nil,
+                    listMode: listMode, resources: resources, resourceStyle: style)
+                guard let card = view.cards.first,
+                      let resource = view.subviews.compactMap({ $0 as? HoverResourceCard }).first,
+                      let scroll = view.subviews.compactMap({ $0 as? NSScrollView }).first else {
+                    check(false, "popup contains resources and preview")
+                    continue
+                }
+                check(resource.frame.minX == scroll.frame.minX && resource.frame.width == scroll.frame.width,
+                    "resources and preview viewport share horizontal edges")
+                check(card.frame.width == scroll.frame.width && card.frame.minX == 0,
+                    "single preview fills the shared content width")
+                check(scroll.frame.minY == 12 && resource.frame.minY - scroll.frame.maxY == 8,
+                    "normal popup has consistent spacing and no empty footer")
+                check(view.subviews.compactMap { $0 as? NSButton }.allSatisfy { $0.isHidden },
+                    "no visible refresh button")
+                let normal = view.preferredSize
+                view.setDataUnavailable(true)
+                view.setFrameSize(view.preferredSize); view.layoutContent()
+                check(view.preferredSize.height > normal.height && scroll.frame.minY > 12,
+                    "status footer reserves space only when needed")
+                view.setDataUnavailable(false)
+                view.setFrameSize(view.preferredSize); view.layoutContent()
+                check(view.preferredSize == normal && scroll.frame.minY == 12,
+                    "recovery collapses the status footer")
+            }
+        }
+        let second = WindowReference(
+            id: UUID(), instance: reference.instance, title: "Second window", isMinimized: false,
+            isFocused: false, canMinimize: true, frame: reference.frame, lifecycle: 2, canClose: true)
+        let view = WindowPreviewView(name: "Fixture", windows: [reference, second], information: nil, resources: resources)
+        let wide = view.preferredSize
+        view.reconcile([reference])
+        view.setFrameSize(view.preferredSize); view.layoutContent()
+        check(view.preferredSize.width < wide.width &&
+              view.cards.first?.frame.width == view.preferredSize.width - 24,
+              "closing one of two windows restores full-width single preview")
+        let resourcesOnly = WindowPreviewView(name: "Fixture", windows: [], information: nil,
+            showWindows: false, resources: resources)
+        check(resourcesOnly.preferredSize.height == 46 + 8 + CGFloat(ResourceCardStyle.compact.cardHeight),
+              "resources-only popup has no reserved preview or status area")
+    }
+
     func run() async {
         checkPreviewGeometry()
+        checkPreviewLayout()
         if CommandLine.arguments.contains("--preview-geometry-only") {
             print("DOCK UI PREVIEW GEOMETRY RESULT failures=\(failures)")
             exit(failures == 0 ? 0 : 1)

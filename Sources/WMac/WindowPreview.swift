@@ -3,10 +3,6 @@ import CoreGraphics
 import OSLog
 @preconcurrency import ScreenCaptureKit
 
-private enum PreviewWindowOperation {
-    case toggleMinimize, toggleMaximize, arrange(WindowArrangement), move(UInt32)
-}
-
 @MainActor
 final class WindowPreviewController {
     private unowned let runtime: TaskbarDelegate
@@ -33,8 +29,6 @@ final class WindowPreviewController {
     private var axTemporarilyUnavailable = false
     private var axEnumerationIncomplete = false
     private var lastEnumerationDiagnostics: AXEnumerationDiagnostics?
-    private var menuTracking = false
-    private var previousFrames: [WindowIdentity: (frame: CGRect, display: UInt32)] = [:]
 
     init(runtime: TaskbarDelegate) { self.runtime = runtime }
 
@@ -84,7 +78,6 @@ final class WindowPreviewController {
     func reconcile() {
         let live = Set(runtime.monitor.snapshot.map(\.id))
         thumbnails.purge(live: live)
-        previousFrames = previousFrames.filter { live.contains($0.key.instance) }
         guard let current else { return }
         if (runtime.displays.hidden && !explicitOpen) || !runtime.valid(current) ||
            (source != nil && (source?.window == nil || source?.isHiddenOrHasHiddenAncestor == true)) { close() }
@@ -126,7 +119,6 @@ final class WindowPreviewController {
         panel = nil; content = nil; current = nil; source = nil
         explicitOpen = false
         includesWindows = false
-        menuTracking = false
         axTemporarilyUnavailable = false
         axEnumerationIncomplete = false
         lastEnumerationDiagnostics = nil
@@ -138,7 +130,7 @@ final class WindowPreviewController {
         closeTask?.cancel()
         closeTask = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(250))
-            guard !Task.isCancelled, let self, !self.pointerOnButton, !self.pointerOnPanel, !self.menuTracking else { return }
+            guard !Task.isCancelled, let self, !self.pointerOnButton, !self.pointerOnPanel else { return }
             self.close()
         }
     }
@@ -173,15 +165,7 @@ final class WindowPreviewController {
                                      showWindows: showWindows, resources: runtime.resourceSummary(capture.memberIDs),
                                      resourceStyle: settings.resourceCardStyle)
         view.onOperation = { [weak self] window, operation in self?.operate(window, operation: operation, capture: capture) }
-        view.onMenuTracking = { [weak self] tracking in
-            guard let self else { return }
-            self.menuTracking = tracking
-            if tracking { self.closeTask?.cancel() }
-            else if !self.pointerOnPanel && !self.pointerOnButton { self.scheduleClose() }
-        }
         view.onSelect = { [weak self] window in self?.select(window, capture: capture) }
-        view.onCloseWindow = { [weak self] window in self?.closeWindow(window, capture: capture) }
-        view.onRefresh = { [weak self] in self?.openExplicit(capture) }
         view.onEnter = { [weak self] in self?.pointerOnPanel = true; self?.closeTask?.cancel() }
         view.onExit = { [weak self] in self?.pointerOnPanel = false; self?.scheduleClose() }
         view.onPermission = { [weak self] in
@@ -193,11 +177,13 @@ final class WindowPreviewController {
         if showWindows && (listMode || information != nil || !runtime.settings.value.showWindowThumbnails || !CGPreflightScreenCaptureAccess()) {
             view.setPermissionHint(allowImages: !listMode && runtime.settings.value.showWindowThumbnails, axTrusted: runtime.permissions.trusted)
         }
-        if showWindows { view.setEnumerationIncomplete(!enumerationComplete) }
+        if showWindows && dataAvailable { view.setEnumerationIncomplete(!enumerationComplete) }
 
-        let destination = place(size: view.frame.size, near: button)
+        let destination = place(size: view.preferredSize, near: button)
         let popup = WindowPreviewPanel(contentRect: destination)
         popup.contentView = view
+        view.layoutContent()
+        view.scrollToInitialPosition()
         popup.onEscape = { [weak self] in self?.close() }
         popup.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
         popup.appearance = runtime.settings.value.theme == .system ? nil : NSAppearance(named: runtime.settings.value.theme == .dark ? .darkAqua : .aqua)
@@ -244,7 +230,7 @@ final class WindowPreviewController {
     }
 
     private func scheduleRefresh(instance id: InstanceID, capture: ButtonCapture) {
-        guard includesWindows, current?.button == capture.button, panel != nil, !menuTracking, runtime.valid(capture) else { return }
+        guard includesWindows, current?.button == capture.button, panel != nil, runtime.valid(capture) else { return }
         refreshRequest &+= 1
         let request = refreshRequest
         let token = generation
@@ -264,6 +250,9 @@ final class WindowPreviewController {
             if !latest.available {
                 self.imageTask?.cancel(); self.thumbnails.clear(); view.clearImages()
                 view.setDataUnavailable(true)
+                view.setPermissionHint(allowImages: !view.listMode && self.runtime.settings.value.showWindowThumbnails,
+                                       axTrusted: self.runtime.permissions.trusted)
+                self.fitPreview(view)
                 return
             }
             let changed = view.reconcile(latest.windows)
@@ -271,6 +260,7 @@ final class WindowPreviewController {
             view.setEnumerationIncomplete(!latest.complete)
             view.setPermissionHint(allowImages: !view.listMode && self.runtime.settings.value.showWindowThumbnails,
                                    axTrusted: self.runtime.permissions.trusted)
+            self.fitPreview(view)
             if (!latest.complete && (!wasIncomplete || changed)) || (latest.complete && (changed || recovered)) {
                 self.generation = UUID(); self.imageTask?.cancel(); view.clearImages(); self.thumbnails.clear()
                 if latest.complete { self.startImages(latest.allWindows, instance: id, capture: capture, token: self.generation) }
@@ -338,17 +328,7 @@ final class WindowPreviewController {
         }
     }
 
-    private func closeWindow(_ window: WindowReference, capture: ButtonCapture) {
-        Task { @MainActor [weak self] in
-            guard let self, self.runtime.valid(capture), capture.memberIDs.contains(window.instance) && (capture.window == nil || capture.window?.identity == window.identity) else { return }
-            let result = await self.runtime.accessibility.close(window)
-            if result.outcome != .closeRequested {
-                self.runtime.notify(tr("Could not close window", "Не удалось закрыть окно"), result.message)
-            }
-        }
-    }
-
-    private func operate(_ window: WindowReference, operation: PreviewWindowOperation, capture: ButtonCapture) {
+    private func operate(_ window: WindowReference, operation: WindowArrangement, capture: ButtonCapture) {
         Task { @MainActor [weak self] in
             guard let self, self.runtime.valid(capture), capture.memberIDs.contains(window.instance),
                   capture.window == nil || capture.window?.identity == window.identity else { return }
@@ -356,64 +336,35 @@ final class WindowPreviewController {
                   let latest = windows.first(where: { $0.identity == window.identity }), runtime.valid(capture) else {
                 runtime.notify(tr("Window unavailable", "Окно недоступно")); return
             }
-            if case .toggleMinimize = operation {
-                let result = latest.isMinimized ? await runtime.accessibility.select(latest) : await runtime.accessibility.minimize(latest)
-                if result.outcome != .restored && result.outcome != .minimized {
-                    runtime.notify(tr("Window operation unavailable", "Операция недоступна"), result.message)
-                }
-                return
-            }
             guard let frame = latest.frame, !latest.isMinimized else {
                 runtime.notify(tr("Restore the window before arranging it", "Восстановите окно перед размещением")); return
             }
-            let displays = connectedDisplays()
-            guard let current = WindowReservationGeometry.bestDisplay(for: frame, in: displays) else {
+            guard let display = WindowReservationGeometry.bestDisplay(for: frame, in: connectedDisplays()) else {
                 runtime.notify(tr("Window display unavailable", "Монитор окна недоступен")); return
             }
-            let target: CGRect?
-            var destination = current.id
-            var restoring = false
-            switch operation {
-            case .toggleMinimize: return
-            case .toggleMaximize:
-                if WindowReservationGeometry.approximatelyEqual(frame, current.available), let saved = previousFrames[latest.identity] {
-                    guard let display = displays.first(where: { $0.id == saved.display }) else {
-                        runtime.notify(tr("Previous display unavailable", "Предыдущий монитор недоступен")); return
-                    }
-                    destination = display.id; restoring = true
-                    target = WindowArrangement.clampedFrame(saved.frame, to: display.available)
-                } else { target = WindowArrangement.maximize.targetFrame(current: frame, workArea: current.available) }
-            case .arrange(let arrangement):
-                if arrangement == .restore {
-                    guard let saved = previousFrames[latest.identity],
-                          let display = displays.first(where: { $0.id == saved.display }) else {
-                        runtime.notify(tr("No restorable previous window size", "Нет доступного предыдущего размера окна")); return
-                    }
-                    destination = display.id; restoring = true
-                    target = WindowArrangement.clampedFrame(saved.frame, to: display.available)
-                } else {
-                    target = arrangement.targetFrame(current: frame, workArea: current.available)
-                }
-            case .move(let id):
-                guard let display = displays.first(where: { $0.id == id }) else {
-                    runtime.notify(tr("Selected display disconnected", "Выбранный монитор отключён")); return
-                }
-                destination = display.id
-                target = WindowArrangement.movedFrame(frame, from: current.available, to: display.available)
-            }
-            guard let target, runtime.valid(capture), connectedDisplays().contains(where: { $0.id == destination }) else { return }
+            guard let target = operation.targetFrame(current: frame, workArea: display.available),
+                  runtime.valid(capture), connectedDisplays().contains(where: { $0.id == display.id }) else { return }
             let changed = await runtime.accessibility.arrangeReservation(latest.instance, windowID: latest.id,
-                expected: frame, target: target, identity: latest.identity, targetDisplayID: destination)
+                expected: frame, target: target, identity: latest.identity, targetDisplayID: display.id)
             guard changed else {
                 runtime.notify(tr("Could not arrange the selected window", "Не удалось разместить выбранное окно"),
                                tr("Its identity, geometry, display or available Accessibility actions changed.", "Изменилась идентичность, геометрия, монитор или доступные действия окна.")); return
             }
-            if restoring { previousFrames[latest.identity] = nil }
-            else if previousFrames[latest.identity] == nil {
-                previousFrames[latest.identity] = (frame, current.id)
-            }
-            if previousFrames.count > 256, let key = previousFrames.keys.first { previousFrames[key] = nil }
         }
+    }
+
+    private func fitPreview(_ view: WindowPreviewView) {
+        guard let panel, content === view else { return }
+        // Keep the popup anchored when the status footer or number of rows changes.
+        var desired = place(size: view.preferredSize, near: source)
+        if source == nil {
+            let old = panel.frame
+            let visible = panel.screen?.visibleFrame ?? NSScreen.main?.visibleFrame ?? old
+            desired.origin.x = max(visible.minX + 10, min(old.minX, visible.maxX - desired.width - 10))
+            desired.origin.y = max(visible.minY + 8, min(old.minY, visible.maxY - desired.height - 8))
+        }
+        if panel.frame != desired { panel.setFrame(desired, display: true) }
+        view.layoutContent()
     }
 
     private func connectedDisplays() -> [WindowReservationDisplay] {
@@ -579,21 +530,17 @@ final class WindowPreviewCard: NSView {
     private let placement = WindowPositionOverlay(frame: .zero)
     private let titleField = NSTextField(labelWithString: "")
     private let stateField = NSTextField(labelWithString: "")
-    private let closeControl = NSButton(frame: .zero)
-    private let minimizeControl = NSButton(frame: .zero)
-    private let maximizeControl = NSButton(frame: .zero)
-    private let moreControl = NSButton(frame: .zero)
     private let showInstance: Bool
     private let listMode: Bool
-    fileprivate var operation: ((WindowReference, PreviewWindowOperation) -> Void)?
-    var menuTracking: ((Bool) -> Void)?
+    fileprivate var operation: ((WindowReference, WindowArrangement) -> Void)?
     var choose: ((WindowReference) -> Void)?
-    var closeWindow: ((WindowReference) -> Void)?
     var focusTarget: NSView { selectControl }
+    static let thumbnailSize = NSSize(width: 256, height: 196)
+    static let listSize = NSSize(width: 504, height: 72)
     init(_ reference: WindowReference, showInstance: Bool, listMode: Bool) {
         self.showInstance = showInstance; self.listMode = listMode
         windowReference = reference
-        super.init(frame: NSRect(x: 0, y: 0, width: listMode ? 500 : 232, height: listMode ? 72 : 190))
+        super.init(frame: NSRect(origin: .zero, size: listMode ? Self.listSize : Self.thumbnailSize))
         wantsLayer = true
         layer?.cornerRadius = 8
         layer?.backgroundColor = (reference.isFocused ? NSColor.selectedContentBackgroundColor.withAlphaComponent(0.22) : NSColor.controlBackgroundColor).cgColor
@@ -610,18 +557,18 @@ final class WindowPreviewCard: NSView {
         previewContent.frame = bounds
         previewContent.autoresizingMask = [.width, .height]
         addSubview(previewContent)
-        thumbnail.frame = listMode ? NSRect(x: 264, y: 6, width: 108, height: 60) :
-            NSRect(x: 6, y: 58, width: 220, height: 126)
+        thumbnail.frame = listMode ? NSRect(x: 390, y: 6, width: 108, height: 60) :
+            NSRect(x: 6, y: 50, width: 244, height: 140)
         previewContent.addSubview(thumbnail)
         picture.frame = thumbnail.bounds
         picture.autoresizingMask = [.width, .height]
         picture.image = NSImage(systemSymbolName: "macwindow", accessibilityDescription: nil)
         picture.imageScaling = .scaleProportionallyUpOrDown
         picture.toolTip = tr("Thumbnail unavailable", "Миниатюра недоступна")
-        titleField.frame = NSRect(x: 8, y: 34, width: 216, height: 20)
+        titleField.frame = NSRect(x: 8, y: 27, width: 240, height: 20)
         titleField.lineBreakMode = .byTruncatingTail
         titleField.stringValue = reference.title + (showInstance ? " — PID \(reference.instance.pid)" : "")
-        stateField.frame = NSRect(x: 8, y: 9, width: 105, height: 17)
+        stateField.frame = NSRect(x: 8, y: 7, width: 240, height: 17)
         stateField.font = .systemFont(ofSize: 11)
         stateField.textColor = .secondaryLabelColor
         stateField.stringValue = reference.isMinimized ? tr("Minimized", "Свёрнуто") : (reference.isFocused ? tr("Active", "Активно") : "")
@@ -632,99 +579,21 @@ final class WindowPreviewCard: NSView {
         placement.autoresizingMask = [.width, .height]
         placement.onArrange = { [weak self] value in
             guard let self else { return }
-            self.operation?(self.windowReference, .arrange(value))
+            self.operation?(self.windowReference, value)
         }
         thumbnail.addSubview(placement)
-        closeControl.frame = NSRect(x: 198, y: 4, width: 26, height: 26)
-        closeControl.image = NSImage(systemSymbolName: "xmark", accessibilityDescription: nil)
-        closeControl.imagePosition = .imageOnly
-        closeControl.isBordered = false
-        closeControl.wantsLayer = true
-        closeControl.layer?.cornerRadius = 13
-        closeControl.layer?.backgroundColor = NSColor.controlBackgroundColor.withAlphaComponent(0.88).cgColor
-        closeControl.contentTintColor = .labelColor
-        closeControl.toolTip = tr("Close window", "Закрыть окно")
-        closeControl.setAccessibilityLabel(tr("Close window", "Закрыть окно"))
-        closeControl.setAccessibilityRole(.button)
-        closeControl.isHidden = !reference.canClose
-        closeControl.target = self
-        closeControl.action = #selector(requestWindowClose)
-        addSubview(closeControl)
-        for (control, symbol, label, selector) in [
-            (minimizeControl, "minus", tr("Minimize / Restore", "Свернуть / восстановить"), #selector(toggleMinimize)),
-            (maximizeControl, "arrow.up.left.and.arrow.down.right", tr("Maximize / Restore size", "Развернуть / восстановить размер"), #selector(toggleMaximize)),
-            (moreControl, "ellipsis", tr("More window actions", "Другие действия окна"), #selector(showMore))
-        ] {
-            control.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
-            control.imagePosition = .imageOnly; control.isBordered = false
-            control.target = self; control.action = selector
-            control.wantsLayer = true; control.layer?.cornerRadius = 13
-            control.layer?.backgroundColor = NSColor.controlBackgroundColor.withAlphaComponent(0.88).cgColor
-            control.contentTintColor = .labelColor; control.toolTip = label
-            control.setAccessibilityRole(.button); control.setAccessibilityLabel(label)
-            addSubview(control)
-        }
         if listMode {
-            titleField.frame = NSRect(x: 8, y: 39, width: 248, height: 20)
-            stateField.frame = NSRect(x: 8, y: 14, width: 248, height: 17)
-            closeControl.frame = NSRect(x: 468, y: 23, width: 26, height: 26)
+            titleField.frame = NSRect(x: 8, y: 39, width: 374, height: 20)
+            stateField.frame = NSRect(x: 8, y: 14, width: 374, height: 17)
         }
-        let y = closeControl.frame.minY
-        minimizeControl.frame = NSRect(x: closeControl.frame.minX - 56, y: y, width: 26, height: 26)
-        maximizeControl.isHidden = true
-        moreControl.frame = NSRect(x: closeControl.frame.minX - 28, y: y, width: 26, height: 26)
         updateControls(reference)
         selectControl.toolTip = reference.title
         selectControl.setAccessibilityLabel(reference.title + (reference.isMinimized ? tr(", minimized", ", свёрнуто") : "") + (reference.isFocused ? tr(", active", ", активно") : ""))
     }
     required init?(coder: NSCoder) { fatalError() }
     @objc private func pick() { choose?(windowReference) }
-    @objc private func requestWindowClose() { closeWindow?(windowReference) }
-    @objc private func toggleMinimize() { operation?(windowReference, .toggleMinimize) }
-    @objc private func toggleMaximize() { operation?(windowReference, .toggleMaximize) }
     private func updateControls(_ reference: WindowReference) {
-        minimizeControl.isEnabled = reference.canMinimize || reference.isMinimized
-        minimizeControl.image = NSImage(systemSymbolName: reference.isMinimized ? "arrow.up.right.square" : "minus", accessibilityDescription: nil)
-        maximizeControl.isEnabled = reference.frame != nil && !reference.isMinimized
         placement.enabled = reference.frame != nil && !reference.isMinimized
-    }
-    @objc private func showMore() {
-        let menu = NSMenu(); menu.autoenablesItems = false
-        let enabled = windowReference.frame != nil && !windowReference.isMinimized
-        func item(_ menu: NSMenu, _ title: String, _ action: PreviewWindowOperation) {
-            let item = NSMenuItem(title: title, action: #selector(menuAction(_:)), keyEquivalent: "")
-            item.target = self; item.representedObject = action; item.isEnabled = enabled
-            menu.addItem(item)
-        }
-        item(menu, tr("Maximize / Restore size", "Развернуть / восстановить размер"), .toggleMaximize)
-        item(menu, tr("Restore previous size", "Восстановить предыдущий размер"), .arrange(.restore))
-        let arrangeItem = NSMenuItem(title: tr("Arrange window", "Разместить окно"), action: nil, keyEquivalent: "")
-        let arrange = NSMenu(); arrange.autoenablesItems = false
-        let options: [(WindowArrangement, String)] = [
-            (.left, tr("Left half", "Левая половина")), (.right, tr("Right half", "Правая половина")),
-            (.top, tr("Top half", "Верхняя половина")), (.bottom, tr("Bottom half", "Нижняя половина")),
-            (.topLeft, tr("Top left", "Верхняя левая четверть")), (.topRight, tr("Top right", "Верхняя правая четверть")),
-            (.bottomLeft, tr("Bottom left", "Нижняя левая четверть")), (.bottomRight, tr("Bottom right", "Нижняя правая четверть")),
-            (.firstThird, tr("First third", "Первая треть")), (.centerThird, tr("Center third", "Средняя треть")),
-            (.lastThird, tr("Last third", "Последняя треть")), (.firstTwoThirds, tr("First two thirds", "Первые две трети")),
-            (.centerTwoThirds, tr("Center two thirds", "Средние две трети")), (.lastTwoThirds, tr("Last two thirds", "Последние две трети")),
-            (.maximize, tr("Maximize", "Развернуть")), (.center, tr("Center", "По центру"))
-        ]
-        for (value, label) in options { item(arrange, label, .arrange(value)) }
-        arrangeItem.submenu = arrange; menu.addItem(arrangeItem)
-        let moveItem = NSMenuItem(title: tr("Move to display", "Переместить на монитор"), action: nil, keyEquivalent: "")
-        let move = NSMenu(); move.autoenablesItems = false
-        for screen in NSScreen.screens {
-            if let id = (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value {
-                item(move, screen.localizedName + " (\(Int(screen.frame.width)) × \(Int(screen.frame.height)))", .move(id))
-            }
-        }
-        moveItem.submenu = move; menu.addItem(moveItem)
-        menuTracking?(true); defer { menuTracking?(false) }
-        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: moreControl.bounds.maxY), in: moreControl)
-    }
-    @objc private func menuAction(_ sender: NSMenuItem) {
-        if let action = sender.representedObject as? PreviewWindowOperation { operation?(windowReference, action) }
     }
     func update(_ reference: WindowReference) {
         if reference.captureState != windowReference.captureState { clearImage() }
@@ -735,7 +604,6 @@ final class WindowPreviewCard: NSView {
                                            (reference.isFocused ? tr(", active", ", активно") : ""))
         layer?.backgroundColor = (reference.isFocused ? NSColor.selectedContentBackgroundColor.withAlphaComponent(0.22) : NSColor.controlBackgroundColor).cgColor
         stateField.stringValue = reference.isMinimized ? tr("Minimized", "Свёрнуто") : (reference.isFocused ? tr("Active", "Активно") : "")
-        closeControl.isHidden = !reference.canClose
         updateControls(reference)
     }
     func clearImage() {
@@ -752,7 +620,7 @@ final class WindowPreviewCard: NSView {
 }
 
 @MainActor
-private final class HoverResourceCard: NSView {
+final class HoverResourceCard: NSView {
     var summary: ProcessResourceAggregate { didSet { updateAccessibility(); needsDisplay = true } }
     let style: ResourceCardStyle
     init(summary: ProcessResourceAggregate, style: ResourceCardStyle, frame: NSRect) {
@@ -773,22 +641,22 @@ private final class HoverResourceCard: NSView {
 }
 
 @MainActor
-private final class WindowPreviewView: NSView {
+final class WindowPreviewView: NSView {
     private let header = NSTextField(labelWithString: "")
     private var resourceCard: HoverResourceCard?
     private let name: String
     private let showInstances: Bool
     let listMode: Bool
-    var onOperation: ((WindowReference, PreviewWindowOperation) -> Void)?
-    var onMenuTracking: ((Bool) -> Void)?
+    private let showWindows: Bool
+    private static let inset: CGFloat = 12
+    private static let gap: CGFloat = 8
+    var onOperation: ((WindowReference, WindowArrangement) -> Void)?
     private let info = NSTextField(labelWithString: "")
     private let permission = NSButton(title: "", target: nil, action: nil)
     private let scroll = NSScrollView()
     private let strip = NSView()
     private(set) var cards: [WindowPreviewCard] = []
     var onSelect: ((WindowReference) -> Void)?
-    var onCloseWindow: ((WindowReference) -> Void)?
-    var onRefresh: (() -> Void)?
     var onPermission: (() -> Void)?
     var onEnter: (() -> Void)?
     var onExit: (() -> Void)?
@@ -797,11 +665,8 @@ private final class WindowPreviewView: NSView {
     init(name: String, windows: [WindowReference], information: String?, showInstances: Bool = false, listMode: Bool = false,
          showWindows: Bool = true, resources: ProcessResourceAggregate? = nil, resourceStyle: ResourceCardStyle = .compact) {
         self.name = name; self.showInstances = showInstances; self.listMode = listMode
-        let resourceHeight = resources == nil ? 0 : CGFloat(resourceStyle.cardHeight) + 10
-        let width: CGFloat = !showWindows ? 280 : (listMode ? 528 : CGFloat(min(3, max(1, windows.count))) * 240 + 16)
-        let windowHeight: CGFloat = listMode ? CGFloat(min(6, max(1, windows.count))) * 76 + 80 : 278
-        let height = (showWindows ? windowHeight : 48) + resourceHeight
-        super.init(frame: NSRect(x: 0, y: 0, width: max(280, width), height: height))
+        self.showWindows = showWindows
+        super.init(frame: NSRect(x: 0, y: 0, width: 280, height: 48))
         wantsLayer = true
         layer?.cornerRadius = 12
         layer?.masksToBounds = true
@@ -814,50 +679,85 @@ private final class WindowPreviewView: NSView {
         backdrop.material = .popover
         backdrop.state = .active
         addSubview(backdrop)
-        header.frame = NSRect(x: 12, y: bounds.height - 33, width: max(210, bounds.width - 98), height: 22)
         header.stringValue = showWindows ? name + " — " + String(windows.count) : name
         header.font = .boldSystemFont(ofSize: 13)
+        header.lineBreakMode = .byTruncatingTail
         addSubview(header)
-        let reload = NSButton(title: tr("Refresh", "Обновить"), target: self, action: #selector(refresh))
-        reload.frame = NSRect(x: bounds.width - 78, y: bounds.height - 37, width: 70, height: 29)
-        reload.autoresizingMask = [.minXMargin]
-        addSubview(reload)
-        reload.isHidden = !showWindows
         if let resources {
-            let card = HoverResourceCard(summary: resources, style: resourceStyle,
-                frame: NSRect(x: 12, y: bounds.height - 40 - CGFloat(resourceStyle.cardHeight), width: bounds.width - 24, height: CGFloat(resourceStyle.cardHeight)))
-            card.autoresizingMask = [.width, .minYMargin]
+            let card = HoverResourceCard(summary: resources, style: resourceStyle, frame: .zero)
             resourceCard = card; addSubview(card)
         }
-        scroll.frame = NSRect(x: 8, y: 38, width: bounds.width - 16, height: max(0, bounds.height - 80 - resourceHeight))
         scroll.isHidden = !showWindows
-        scroll.autoresizingMask = [.width]
         scroll.drawsBackground = false
         scroll.hasHorizontalScroller = !listMode
         scroll.hasVerticalScroller = listMode
         scroll.autohidesScrollers = true
+        scroll.scrollerStyle = .overlay
         scroll.documentView = strip
         addSubview(scroll)
         for window in windows { addCard(window) }
-        layoutCards()
-        if listMode {
-            scroll.contentView.scroll(to: NSPoint(x: 0, y: max(0, strip.frame.height - scroll.contentSize.height)))
-            scroll.reflectScrolledClipView(scroll.contentView)
-        }
-        info.frame = NSRect(x: 10, y: 7, width: bounds.width - 18, height: 24)
-        info.autoresizingMask = [.width]
         info.font = .systemFont(ofSize: 12)
         info.textColor = .secondaryLabelColor
         info.lineBreakMode = .byTruncatingTail
         info.stringValue = information ?? ""
         addSubview(info)
-        permission.frame = NSRect(x: 8, y: 6, width: bounds.width - 16, height: 28)
-        permission.autoresizingMask = [.width]
         permission.target = self; permission.action = #selector(permit)
         permission.isHidden = true
         addSubview(permission)
+        setFrameSize(preferredSize)
+        layoutContent()
     }
     required init?(coder: NSCoder) { fatalError() }
+
+    private var showsFooter: Bool { !permission.isHidden || !info.stringValue.isEmpty }
+    private var showsCards: Bool { showWindows && !cards.isEmpty }
+    private var cardAreaHeight: CGFloat {
+        guard showsCards else { return 0 }
+        if !listMode { return WindowPreviewCard.thumbnailSize.height }
+        let count = CGFloat(min(6, cards.count))
+        return count * WindowPreviewCard.listSize.height + (count - 1) * Self.gap
+    }
+
+    var preferredSize: NSSize {
+        let count = CGFloat(min(3, max(1, cards.count)))
+        let contentWidth = listMode ? WindowPreviewCard.listSize.width :
+            count * WindowPreviewCard.thumbnailSize.width + (count - 1) * Self.gap
+        let width = showsCards ? contentWidth + 2 * Self.inset : 280
+        var height = 2 * Self.inset + 22
+        if let resourceCard { height += Self.gap + CGFloat(resourceCard.style.cardHeight) }
+        if showsCards { height += Self.gap + cardAreaHeight }
+        if showsFooter { height += Self.gap + 28 }
+        return NSSize(width: width, height: height)
+    }
+
+    func layoutContent() {
+        let inset = Self.inset, gap = Self.gap
+        let width = max(0, bounds.width - 2 * inset)
+        var top = bounds.height - inset
+        top -= 22
+        header.frame = NSRect(x: inset, y: top, width: width, height: 22)
+        if let resourceCard {
+            let height = CGFloat(resourceCard.style.cardHeight)
+            top -= gap + height
+            resourceCard.frame = NSRect(x: inset, y: top, width: width, height: height)
+        }
+        let footerHeight: CGFloat = showsFooter ? 28 : 0
+        let bottom = inset + (showsFooter ? footerHeight + gap : 0)
+        info.isHidden = !permission.isHidden || info.stringValue.isEmpty
+        info.frame = NSRect(x: inset, y: inset, width: width, height: footerHeight)
+        permission.frame = info.frame
+        scroll.isHidden = !showsCards
+        scroll.frame = NSRect(x: inset, y: bottom, width: width, height: showsCards ? max(0, top - gap - bottom) : 0)
+        layoutCards()
+    }
+
+    func scrollToInitialPosition() {
+        if listMode {
+            scroll.contentView.scroll(to: NSPoint(x: 0, y: max(0, strip.frame.height - scroll.contentSize.height)))
+            scroll.reflectScrolledClipView(scroll.contentView)
+        }
+    }
+
     func updateResources(_ summary: ProcessResourceAggregate?) {
         if let summary { resourceCard?.summary = summary }
     }
@@ -873,18 +773,17 @@ private final class WindowPreviewView: NSView {
     private func addCard(_ window: WindowReference) {
         let card = WindowPreviewCard(window, showInstance: showInstances, listMode: listMode)
         card.choose = { [weak self] value in self?.onSelect?(value) }
-        card.closeWindow = { [weak self] value in self?.onCloseWindow?(value) }
         card.operation = { [weak self] value, operation in self?.onOperation?(value, operation) }
-        card.menuTracking = { [weak self] tracking in self?.onMenuTracking?(tracking) }
         strip.addSubview(card); cards.append(card)
     }
     private func layoutCards() {
-        let count = max(1, cards.count)
-        strip.setFrameSize(listMode ? NSSize(width: 508, height: CGFloat(count) * 76) :
-            NSSize(width: CGFloat(count) * 240, height: 198))
+        let size = listMode ? WindowPreviewCard.listSize : WindowPreviewCard.thumbnailSize
+        let count = CGFloat(max(1, cards.count)), gap = Self.gap
+        strip.setFrameSize(listMode ? NSSize(width: size.width, height: count * size.height + (count - 1) * gap) :
+            NSSize(width: count * size.width + (count - 1) * gap, height: size.height))
         for (index, card) in cards.enumerated() {
-            card.frame.origin = listMode ? NSPoint(x: 4, y: CGFloat(count - 1 - index) * 76 + 2) :
-                NSPoint(x: CGFloat(index) * 240 + 4, y: 4)
+            card.frame.origin = listMode ? NSPoint(x: 0, y: CGFloat(cards.count - 1 - index) * (size.height + gap)) :
+                NSPoint(x: CGFloat(index) * (size.width + gap), y: 0)
         }
     }
     /// Returns true when a fresh thumbnail association is required.
@@ -933,7 +832,6 @@ private final class WindowPreviewView: NSView {
               card.windowReference.captureState == reference.captureState else { return }
         card.show(image, cached: cached)
     }
-    @objc private func refresh() { onRefresh?() }
     @objc private func permit() { onPermission?() }
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
