@@ -105,6 +105,20 @@ import AppKit
                     "recovery collapses the status footer")
             }
         }
+        let second = WindowReference(
+            id: UUID(), instance: reference.instance, title: "Second window", isMinimized: false,
+            isFocused: false, canMinimize: true, frame: reference.frame, lifecycle: 2, canClose: true)
+        let view = WindowPreviewView(name: "Fixture", windows: [reference, second], information: nil, resources: resources)
+        let wide = view.preferredSize
+        view.reconcile([reference])
+        view.setFrameSize(view.preferredSize); view.layoutContent()
+        check(view.preferredSize.width < wide.width &&
+              view.cards.first?.frame.width == view.preferredSize.width - 24,
+              "closing one of two windows restores full-width single preview")
+        let resourcesOnly = WindowPreviewView(name: "Fixture", windows: [], information: nil,
+            showWindows: false, resources: resources)
+        check(resourcesOnly.preferredSize.height == 46 + 8 + CGFloat(ResourceCardStyle.compact.cardHeight),
+              "resources-only popup has no reserved preview or status area")
     }
 
     func run() async {

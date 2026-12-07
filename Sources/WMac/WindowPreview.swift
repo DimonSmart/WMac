@@ -250,6 +250,8 @@ final class WindowPreviewController {
             if !latest.available {
                 self.imageTask?.cancel(); self.thumbnails.clear(); view.clearImages()
                 view.setDataUnavailable(true)
+                view.setPermissionHint(allowImages: !view.listMode && self.runtime.settings.value.showWindowThumbnails,
+                                       axTrusted: self.runtime.permissions.trusted)
                 self.fitPreview(view)
                 return
             }
@@ -358,7 +360,7 @@ final class WindowPreviewController {
         if source == nil {
             let old = panel.frame
             let visible = panel.screen?.visibleFrame ?? NSScreen.main?.visibleFrame ?? old
-            desired.origin.x = old.minX
+            desired.origin.x = max(visible.minX + 10, min(old.minX, visible.maxX - desired.width - 10))
             desired.origin.y = max(visible.minY + 8, min(old.minY, visible.maxY - desired.height - 8))
         }
         if panel.frame != desired { panel.setFrame(desired, display: true) }
@@ -646,7 +648,6 @@ final class WindowPreviewView: NSView {
     private let showInstances: Bool
     let listMode: Bool
     private let showWindows: Bool
-    private let preferredWidth: CGFloat
     private static let inset: CGFloat = 12
     private static let gap: CGFloat = 8
     var onOperation: ((WindowReference, WindowArrangement) -> Void)?
@@ -665,11 +666,7 @@ final class WindowPreviewView: NSView {
          showWindows: Bool = true, resources: ProcessResourceAggregate? = nil, resourceStyle: ResourceCardStyle = .compact) {
         self.name = name; self.showInstances = showInstances; self.listMode = listMode
         self.showWindows = showWindows
-        let count = CGFloat(min(3, max(1, windows.count)))
-        let contentWidth = listMode ? WindowPreviewCard.listSize.width :
-            count * WindowPreviewCard.thumbnailSize.width + (count - 1) * Self.gap
-        preferredWidth = showWindows ? contentWidth + 2 * Self.inset : 280
-        super.init(frame: NSRect(x: 0, y: 0, width: preferredWidth, height: 48))
+        super.init(frame: NSRect(x: 0, y: 0, width: 280, height: 48))
         wantsLayer = true
         layer?.cornerRadius = 12
         layer?.masksToBounds = true
@@ -722,11 +719,15 @@ final class WindowPreviewView: NSView {
     }
 
     var preferredSize: NSSize {
+        let count = CGFloat(min(3, max(1, cards.count)))
+        let contentWidth = listMode ? WindowPreviewCard.listSize.width :
+            count * WindowPreviewCard.thumbnailSize.width + (count - 1) * Self.gap
+        let width = showsCards ? contentWidth + 2 * Self.inset : 280
         var height = 2 * Self.inset + 22
         if let resourceCard { height += Self.gap + CGFloat(resourceCard.style.cardHeight) }
         if showsCards { height += Self.gap + cardAreaHeight }
         if showsFooter { height += Self.gap + 28 }
-        return NSSize(width: preferredWidth, height: height)
+        return NSSize(width: width, height: height)
     }
 
     func layoutContent() {
