@@ -1,4 +1,5 @@
 import AppKit
+import OSLog
 @preconcurrency import ApplicationServices
 
 struct WindowIdentity: Hashable, Sendable {
@@ -158,6 +159,8 @@ enum AXElementClassification {
     case included(AXWindowValue, AXElementDiagnostic?)
     case excluded(AXElementDiagnostic)
 }
+private let windowActionLog = Logger(subsystem: "app.wmac", category: "WindowActivation")
+
 struct AccessibilityBoundary: Sendable {
     var observesWindows = true
     var trusted: @Sendable () -> Bool = { AXIsProcessTrusted() }
@@ -298,27 +301,36 @@ struct AccessibilityBoundary: Sendable {
             }
             return nil
         }
-        let minimized = AXUIElementSetAttributeValue(element, kAXMinimizedAttribute as CFString,
-                                                     action == .minimize ? kCFBooleanTrue : kCFBooleanFalse)
-        guard minimized == .success else { return "Cannot change window minimization (AX \(minimized.rawValue))." }
+        var current: CFTypeRef?
+        let read = AXUIElementCopyAttributeValue(element, kAXMinimizedAttribute as CFString, &current)
+        guard read == .success, let isMinimized = current as? Bool else {
+            return "Cannot read window minimization (AX \(read.rawValue))."
+        }
+        let desired = action == .minimize
+        if isMinimized != desired {
+            let result = AXUIElementSetAttributeValue(element, kAXMinimizedAttribute as CFString,
+                                                       desired ? kCFBooleanTrue : kCFBooleanFalse)
+            windowActionLog.debug("pid=\(id.pid) AXMinimized=\(desired) result=\(result.rawValue)")
+            guard result == .success else { return "Cannot change window minimization (AX \(result.rawValue))." }
+        }
         if action == .restore {
             guard valid() else { return "Process exited while restoring window." }
-            // Deminiaturization animation can temporarily reject raise. Retry
-            // only transient cannotComplete responses within a fixed deadline.
-            let deadline = Date().addingTimeInterval(1.5)
-            while true {
-                guard valid() else { return "Process exited before raising window." }
-                let main = AXUIElementSetAttributeValue(element, kAXMainAttribute as CFString, kCFBooleanTrue)
-                guard valid() else { return "Process exited before raising window." }
-                let raise = AXUIElementPerformAction(element, kAXRaiseAction as CFString)
-                if main == .success && raise == .success { break }
-                guard (main == .success || main == .cannotComplete), (raise == .success || raise == .cannotComplete), Date() < deadline else {
-                    return "Window restored, but main/raise was limited (AX \(main.rawValue)/\(raise.rawValue))."
-                }
-                Thread.sleep(forTimeInterval: 0.05)
+            // Main and raise are independent best-effort requests. Some apps
+            // reject AXMain even though AXRaise succeeds. Observe the result.
+            let main = AXUIElementSetAttributeValue(element, kAXMainAttribute as CFString, kCFBooleanTrue)
+            guard valid() else { return "Process exited before raising window." }
+            let raise = AXUIElementPerformAction(element, kAXRaiseAction as CFString)
+            windowActionLog.debug("pid=\(id.pid) AXMain=\(main.rawValue) AXRaise=\(raise.rawValue)")
+            if main != .success || raise != .success {
+                return "Window main/raise was limited (AX \(main.rawValue)/\(raise.rawValue))."
             }
         }
         return nil
+    }
+    var isForeground: @MainActor @Sendable (InstanceID) -> Bool = { id in
+        guard let app = NSWorkspace.shared.frontmostApplication else { return false }
+        return app.processIdentifier == id.pid && !app.isTerminated && !app.isHidden
+            && ProcessLifetime.startDate(for: app) == id.startDate
     }
     var activate: @MainActor @Sendable (InstanceID) -> Bool = { id in
         guard let app = NSRunningApplication(processIdentifier: id.pid), !app.isTerminated,
@@ -534,7 +546,12 @@ final class AccessibilityService: @unchecked Sendable {
             state.records = refreshed
             let keys = Set(state.records.map { $0.snapshot.id })
             if let last = state.lastActive, !keys.contains(last) { state.lastActive = nil }
-            if let toggled = state.minimizedByToggle, !keys.contains(toggled) { state.minimizedByToggle = nil }
+            // A manual restore (or a different application action) invalidates
+            // the toggle history. It must not override a newly focused window.
+            if let toggled = state.minimizedByToggle,
+               !state.records.contains(where: { $0.snapshot.id == toggled && $0.snapshot.isMinimized }) {
+                state.minimizedByToggle = nil
+            }
             if let focused = state.records.first(where: { $0.snapshot.isFocused && !$0.snapshot.isMinimized }) { state.lastActive = focused.snapshot.id }
             states[id] = state
             if wasUnavailable || previous.map(\.snapshot) != state.records.map(\.snapshot) { publishChange(id) }
@@ -681,7 +698,13 @@ final class AccessibilityService: @unchecked Sendable {
             }
         }
     }
-    private struct Prepared: Sendable { let outcome: WindowActionResult.Outcome; let message: String }
+    private struct Prepared: Sendable {
+        let outcome: WindowActionResult.Outcome
+        let message: String
+        var target: WindowIdentity? = nil
+        var action: WindowAction? = nil
+    }
+    @MainActor private var switching: Set<InstanceID> = []
     func select(_ window: WindowReference) async -> WindowActionResult {
         await act(window.instance, selected: window.identity, toggle: false, active: false)
     }
@@ -735,15 +758,82 @@ final class AccessibilityService: @unchecked Sendable {
     func switchTo(_ instance: InstanceID, minimizeIfActive: Bool = false, isActive: Bool = false) async -> WindowActionResult {
         await act(instance, selected: nil, toggle: minimizeIfActive, active: isActive)
     }
-    private func act(_ id: InstanceID, selected: WindowIdentity?, toggle: Bool, active: Bool) async -> WindowActionResult {
+    // Each attempt resolves the exact identity again; an old AX handle is
+    // never reused after a failed enumeration or across an activation.
+    private func retryRestore(_ target: WindowIdentity) async -> String? {
+        await withCheckedContinuation { continuation in
+            queue.async {
+                guard case .windows = self.refresh(target.instance),
+                      let record = self.states[target.instance]?.records.first(where: { $0.snapshot.identity == target }),
+                      self.boundary.live(target.instance) else {
+                    continuation.resume(returning: "The selected window is no longer available."); return
+                }
+                continuation.resume(returning: self.boundary.perform(target.instance, record.element, .restore))
+            }
+        }
+    }
+
+    @MainActor private func observeAction(_ target: WindowIdentity, action: WindowAction) async -> Bool {
+        // AX operations may acknowledge a request before the animation or
+        // activation finishes. Poll only after explicit user actions.
+        let deadline = Date().addingTimeInterval(1)
+        for attempt in 0..<6 {
+            if attempt > 0 {
+                guard Date() < deadline else { break }
+                try? await Task.sleep(for: .milliseconds(100))
+            }
+            guard boundary.live(target.instance) else { return false }
+            if case .windows(let windows, _) = await windows(for: target.instance),
+               let window = windows.first(where: { $0.identity == target }) {
+                if action == .minimize && window.isMinimized { return true }
+                if action == .restore && !window.isMinimized && window.isFocused
+                    && boundary.isForeground(target.instance) { return true }
+            }
+        }
+        return false
+    }
+
+    private func rememberConfirmedAction(_ target: WindowIdentity, action: WindowAction) async {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            queue.async {
+                if var state = self.states[target.instance],
+                   let record = state.records.first(where: { $0.snapshot.identity == target }) {
+                    if action == .minimize && record.snapshot.isMinimized {
+                        state.lastActive = target.axID
+                        state.minimizedByToggle = target.axID
+                    } else if action == .restore && !record.snapshot.isMinimized {
+                        state.lastActive = target.axID
+                        state.minimizedByToggle = nil
+                    }
+                    self.states[target.instance] = state
+                }
+                continuation.resume()
+            }
+        }
+    }
+
+    @MainActor private func act(_ id: InstanceID, selected: WindowIdentity?, toggle: Bool, active: Bool) async -> WindowActionResult {
+        func result(_ outcome: WindowActionResult.Outcome, _ message: String, _ accepted: Bool = false) -> WindowActionResult {
+            if outcome == .unavailable || outcome == .activatedOnly {
+                windowActionLog.notice("pid=\(id.pid) outcome=\(String(describing: outcome), privacy: .public) activationAccepted=\(accepted) detail=\(message, privacy: .public)")
+            } else {
+                windowActionLog.debug("pid=\(id.pid) outcome=\(String(describing: outcome), privacy: .public) activationAccepted=\(accepted) detail=\(message, privacy: .public)")
+            }
+            return WindowActionResult(outcome: outcome, message: message, activationAccepted: accepted)
+        }
+        guard switching.insert(id).inserted else {
+            return result(.unavailable, "A window action for this instance is already in progress.")
+        }
+        defer { switching.remove(id) }
+        let foreground = active && boundary.isForeground(id)
         let prepared: Prepared = await withCheckedContinuation { continuation in
             queue.async {
                 let refreshed = self.refresh(id)
-                if case .unavailable(let message, _) = refreshed {
-                    continuation.resume(returning: Prepared(outcome: .activatedOnly, message: message + " Attempted process activation.")); return
-                }
-                guard var state = self.states[id] else {
-                    continuation.resume(returning: Prepared(outcome: .activatedOnly, message: "Window state unavailable; attempted process activation.")); return
+                guard case .windows(_, let diagnostics) = refreshed, let state = self.states[id] else {
+                    let message: String
+                    if case .unavailable(let reason, _) = refreshed { message = reason }
+                    else { message = "Window state unavailable." }
+                    continuation.resume(returning: Prepared(outcome: .activatedOnly, message: message)); return
                 }
                 let selectedRecord: Record?
                 if let selected { selectedRecord = state.records.first { $0.snapshot.identity == selected } }
@@ -756,37 +846,75 @@ final class AccessibilityService: @unchecked Sendable {
                     continuation.resume(returning: Prepared(outcome: .unavailable, message: "Process lifetime no longer matches.")); return
                 }
                 guard let record = selectedRecord else {
-                    let outcome: WindowActionResult.Outcome = selected == nil && state.records.isEmpty ? .noManageableWindows : .activatedOnly
-                    continuation.resume(returning: Prepared(outcome: outcome, message: "No manageable window exists; attempted process activation.")); return
+                    let empty = selected == nil && state.records.isEmpty && diagnostics.status == .empty
+                    continuation.resume(returning: Prepared(outcome: empty ? .noManageableWindows : .activatedOnly,
+                        message: empty ? "No manageable window exists." : "No window could be confirmed by Accessibility.")); return
                 }
-                let minimize = selected == nil && toggle && active && state.minimizedByToggle == nil
+                let minimize = selected == nil && toggle && foreground && state.minimizedByToggle == nil
                     && record.snapshot.isFocused && !record.snapshot.isMinimized
                 if minimize && !record.snapshot.canMinimize {
-                    continuation.resume(returning: Prepared(outcome: .activatedOnly, message: "Active window cannot be minimized; attempted process activation.")); return
+                    continuation.resume(returning: Prepared(outcome: .activatedOnly, message: "Active window cannot be minimized.")); return
                 }
-                if let error = self.boundary.perform(id, record.element, minimize ? .minimize : .restore) {
-                    // Partial action failure does not prove destruction. Future
-                    // actions still require a fresh enumeration and lifetime check.
-                    continuation.resume(returning: Prepared(outcome: .activatedOnly, message: error + " Attempted process activation.")); return
-                }
-                guard self.boundary.live(id) else {
-                    self.invalidate(id)
-                    continuation.resume(returning: Prepared(outcome: .unavailable, message: "Process exited during window action.")); return
-                }
-                state.lastActive = record.snapshot.id
-                state.minimizedByToggle = minimize ? record.snapshot.id : nil
-                self.states[id] = state
-                continuation.resume(returning: Prepared(outcome: minimize ? .minimized : .restored,
-                                                       message: minimize ? "Minimized the focused window." : "Restored and raised the selected window."))
+                let action: WindowAction = minimize ? .minimize : .restore
+                let error = self.boundary.perform(id, record.element, action)
+                continuation.resume(returning: Prepared(outcome: error == nil ? (minimize ? .minimized : .restored) : .activatedOnly,
+                    message: error ?? "Window action requested.", target: record.snapshot.identity, action: action))
             }
         }
-        // An explicit window selection must never fall back to activating an arbitrary window.
-        if selected != nil && prepared.outcome != .restored {
-            return WindowActionResult(outcome: .unavailable, message: prepared.message, activationAccepted: false)
+        guard let target = prepared.target, let action = prepared.action else {
+            // Explicit selections never degrade to activation of a different window.
+            guard selected == nil, boundary.live(id) else { return result(.unavailable, prepared.message) }
+            let accepted = boundary.activate(id)
+            return result(accepted ? prepared.outcome : .unavailable,
+                          prepared.message + (accepted ? " Process activation requested." : " Process activation was rejected."), accepted)
         }
-        let activated = await boundary.activate(id)
-        let outcome: WindowActionResult.Outcome = activated ? prepared.outcome : .unavailable
-        return WindowActionResult(outcome: outcome, message: prepared.message + (activated ? "" : " Process activation was rejected."), activationAccepted: activated)
+        if action == .minimize {
+            // Do not reactivate a process after minimizing its focused window.
+            if await observeAction(target, action: .minimize) {
+                await rememberConfirmedAction(target, action: .minimize)
+                return result(.minimized, "Confirmed that the selected window was minimized.")
+            }
+            return result(.unavailable, prepared.message + " Minimization could not be confirmed.")
+        }
+
+        // For explicit selection, only activate after an accepted request or
+        // an observed exact target, never as a fallback for a vanished window.
+        var requestAccepted = prepared.outcome == .restored
+        var detail = prepared.message
+        if selected != nil && !requestAccepted {
+            if let error = await retryRestore(target) { detail = error }
+            else { requestAccepted = true }
+            if !requestAccepted {
+                if case .windows(let windows, _) = await windows(for: id),
+                   windows.contains(where: { $0.identity == target && !$0.isMinimized && $0.isFocused }) {
+                    requestAccepted = true
+                }
+            }
+            guard requestAccepted else { return result(.unavailable, detail) }
+        }
+        if selected != nil {
+            guard case .windows(let windows, _) = await windows(for: id),
+                  windows.contains(where: { $0.identity == target }) else {
+                return result(.unavailable, "The selected window is no longer available.")
+            }
+        }
+        guard boundary.live(id) else { return result(.unavailable, "Process exited during window action.") }
+        var accepted = boundary.activate(id)
+        if await observeAction(target, action: .restore) {
+            await rememberConfirmedAction(target, action: .restore)
+            return result(.restored, "Confirmed restoration and focus of the selected window.", accepted)
+        }
+        // Activation can make a previously unresponsive window actionable.
+        // Retry exactly once using fresh AX identity and observed state.
+        windowActionLog.debug("pid=\(id.pid) initial restore unconfirmed; retrying exact window")
+        if !boundary.isForeground(id) { accepted = boundary.activate(id) || accepted }
+        if let error = await retryRestore(target) { detail = error }
+        if await observeAction(target, action: .restore) {
+            await rememberConfirmedAction(target, action: .restore)
+            return result(.restored, "Confirmed restoration after retry.", accepted)
+        }
+        return result(selected == nil && accepted ? .activatedOnly : .unavailable,
+                      detail + " Restoration and focus could not be confirmed.", accepted)
     }
 }
 

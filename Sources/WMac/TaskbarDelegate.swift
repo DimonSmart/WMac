@@ -402,6 +402,10 @@ func tr(_ en: String, _ ru: String) -> String {
             } else {
                 let result = await accessibility.switchTo(id)
                 if result.outcome == .noManageableWindows { await requestReopen(capture, instance: id) }
+                else if result.outcome == .activatedOnly || result.outcome == .unavailable {
+                    notify(tr("Window control limited", "Управление окнами ограничено"), result.message)
+                    explainPermission()
+                }
             }
             return
         }
@@ -429,7 +433,12 @@ func tr(_ en: String, _ ru: String) -> String {
             let result: WindowActionResult
             if let window = value.window { result = await accessibility.select(window) }
             else { result = await accessibility.switchTo(value.instance) }
-            if result.outcome == .unavailable { notify(tr("Window unavailable", "Окно недоступно"), result.message) }
+            if result.outcome == .noManageableWindows && value.window == nil {
+                await requestReopen(value.capture, instance: value.instance)
+            } else if result.outcome == .unavailable || result.outcome == .activatedOnly {
+                notify(tr("Window control limited", "Управление окнами ограничено"), result.message)
+                explainPermission()
+            }
         }
     }
     private func requestReopen(_ capture: ButtonCapture, instance: InstanceID) async {

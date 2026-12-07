@@ -216,10 +216,14 @@ final class ControlledAX: @unchecked Sendable {
     var allowed = true
     var alive = true
     var activation = true
+    var foreground = true
+    var delayedReads = 0
+    var pendingValues: [AXWindowValue]?
     var values: [AXWindowValue] = []
     var reportOverride: AXEnumerationDiagnostics?
     var actions: [WindowAction] = []
     var actionError: String?
+    var ignoredActions = 0
     var readError: String?
     var reads = 0
     var activationRequests = 0
@@ -239,6 +243,10 @@ final class ControlledAX: @unchecked Sendable {
                                                       failedAttribute: "kAXWindowsAttribute", axError: nil)
                 return .failure(AXFailure(message: error, diagnostics: report))
             }
+            if let pending = self.pendingValues {
+                if self.delayedReads == 0 { self.values = pending; self.pendingValues = nil }
+                else { self.delayedReads -= 1 }
+            }
             let status: AXEnumerationStatus = self.values.isEmpty ? .empty : .complete
             let diagnostics = self.reportOverride ?? AXEnumerationDiagnostics(status: status,
                                                                                listedElements: self.values.count,
@@ -253,15 +261,19 @@ final class ControlledAX: @unchecked Sendable {
             self.allCallsOffMain = self.allCallsOffMain && !Thread.isMainThread
             self.actions.append(action)
             if let error = self.actionError { return error }
-            self.values = self.values.map { value in
+            if self.ignoredActions > 0 { self.ignoredActions -= 1; return nil }
+            let updated = self.values.map { value in
                 let target = CFEqual(value.element, element)
                 return AXWindowValue(element: value.element, title: value.title,
                                      minimized: target ? action == .minimize : value.minimized,
                                      focused: target && action == .restore, canMinimize: value.canMinimize)
             }
+            if self.delayedReads > 0 { self.pendingValues = updated }
+            else { self.values = updated }
             return nil
         } }
         boundary.activate = { _ in self.lock.withLock { self.activationRequests += 1; return self.alive && self.activation } }
+        boundary.isForeground = { _ in self.lock.withLock { self.alive && self.activation && self.foreground } }
         return boundary
     }
 }
@@ -344,6 +356,52 @@ if case .windows(let initial, let initialDiagnostics) = await windowService.wind
     check(minimizeResult.outcome == .minimized, "toggle minimizes focused window")
     let toggleRestore = await windowService.switchTo(windowInstance, minimizeIfActive: true, isActive: true)
     check(toggleRestore.outcome == .restored && controlled.lock.withLock { controlled.values[1].focused && !controlled.values[1].minimized }, "next toggle restores the same AX identity")
+    // An acknowledged but ineffective action must be retried, not reported restored.
+    controlled.edit {
+        $0.values = $0.values.map { value in
+            AXWindowValue(element: value.element, title: value.title, minimized: true,
+                          focused: false, canMinimize: value.canMinimize)
+        }
+        $0.ignoredActions = 1
+    }
+    let beforeRetry = controlled.lock.withLock { controlled.actions.count }
+    let recoveredRestore = await windowService.switchTo(windowInstance)
+    check(recoveredRestore.outcome == .restored && controlled.lock.withLock { controlled.actions.count == beforeRetry + 2 },
+          "an acknowledged but ineffective restore is retried and verified")
+    controlled.edit {
+        $0.values = $0.values.map { value in
+            AXWindowValue(element: value.element, title: value.title, minimized: true,
+                          focused: false, canMinimize: value.canMinimize)
+        }
+        $0.ignoredActions = 2
+    }
+    let unconfirmedRestore = await windowService.switchTo(windowInstance)
+    check(unconfirmedRestore.outcome == .activatedOnly, "two ineffective restore requests never report restored")
+    controlled.edit { $0.delayedReads = 2 }
+    let beforeDelayed = controlled.lock.withLock { controlled.actions.count }
+    let delayedRestore = await windowService.switchTo(windowInstance)
+    check(delayedRestore.outcome == .restored && controlled.lock.withLock { controlled.actions.count == beforeDelayed + 1 },
+          "delayed AX state is observed without repeating a successful request")
+    controlled.edit { $0.foreground = false }
+    let notForeground = await windowService.switchTo(windowInstance)
+    check(notForeground.outcome == .activatedOnly && notForeground.activationAccepted,
+          "accepted activation without foreground confirmation is not restored")
+    controlled.edit { $0.foreground = true; $0.actionError = "AXMain unsupported" }
+    let partialSuccess = await windowService.switchTo(windowInstance)
+    check(partialSuccess.outcome == .restored, "observed exact foreground window wins over a partial AX error")
+    controlled.edit { $0.actionError = nil }
+    _ = await windowService.select(initial[1])
+    _ = await windowService.switchTo(windowInstance, minimizeIfActive: true, isActive: true)
+    // User restores the previously minimized window and focuses another.
+    controlled.edit {
+        $0.values = $0.values.enumerated().map { index, value in
+            AXWindowValue(element: value.element, title: value.title, minimized: false,
+                          focused: index == 0, canMinimize: value.canMinimize)
+        }
+    }
+    let externalToggle = await windowService.switchTo(windowInstance, minimizeIfActive: true, isActive: true)
+    check(externalToggle.outcome == .minimized && controlled.lock.withLock { controlled.values[0].minimized && !controlled.values[1].minimized },
+          "manual restoration clears toggle history and respects newly focused window")
     _ = await windowService.select(initial[0])
     let lastActive = await windowService.switchTo(windowInstance)
     check(lastActive.outcome == .restored && controlled.lock.withLock { controlled.values[0].focused }, "selection updates ordinary-switch last-active choice")
@@ -397,7 +455,21 @@ if case .windows(let initial, let initialDiagnostics) = await windowService.wind
     check(skippedSelection.outcome == .unavailable && !skippedSelection.activationAccepted &&
           controlled.lock.withLock { controlled.activationRequests == activationsBeforeSkippedSelection },
           "a skipped AX element cannot be selected or fall back to process activation")
-    controlled.edit { $0.reportOverride = nil; $0.readError = "Controlled root enumeration failure" }
+    controlled.edit {
+        $0.values = []
+        $0.reportOverride = AXEnumerationDiagnostics(status: .partial, listedElements: 1, inspectedElements: 1,
+            confirmedElements: 0, skippedElements: 1, issues: [partialIssue],
+            failureReason: nil, failedAttribute: nil, axError: nil)
+    }
+    // Use a separate service so the intentionally missing window does not
+    // invalidate the identity used by the remaining lifecycle tests.
+    let partialService = AccessibilityService(boundary: controlled.boundary())
+    let partialEmpty = await partialService.switchTo(windowInstance)
+    check(partialEmpty.outcome == .activatedOnly, "empty partial enumeration never requests reopening")
+    controlled.edit {
+        $0.values = [AXWindowValue(element: $0.second, title: "Renamed", minimized: false, focused: true, canMinimize: false)]
+        $0.reportOverride = nil; $0.readError = "Controlled root enumeration failure"
+    }
     if case .unavailable(let message, let diagnostics) = await windowService.windows(for: windowInstance) {
         check(message.contains("Controlled root enumeration failure") && diagnostics?.status == .unavailable,
               "root AX enumeration failure remains unavailable rather than an empty window list")
