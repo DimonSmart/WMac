@@ -38,6 +38,41 @@ import Foundation
     check(bounded, "bounded dock wave stays within corridor and ordered across a continuous pointer sweep")
     check(DockMagnificationLayout.calculate(origins: [], baseSize: base, maximumSize: 128, pitch: pitch, pointer: 0).isEmpty,
           "empty dock row has no synthetic icons")
+    let regions = PanelRegions(width: 1200, contentWidth: 220)
+    func services(_ pointer: CGFloat?, _ maximum: CGFloat = 128, _ strength: CGFloat = 1,
+                  leftLimit: CGFloat = 400, rightLimit: CGFloat = 800) -> ServiceMagnificationLayout {
+        ServiceMagnificationLayout.calculate(regions: regions, baseSize: base, maximumSize: maximum,
+            pitch: pitch, pointer: pointer, strength: strength,
+            launcherLimit: leftLimit, utilitiesLimit: rightLimit)
+    }
+    let rest = services(nil)
+    check(rest.launcher == regions.launcher && rest.clock == regions.clock && rest.controls == regions.controls,
+          "service items restore their original geometry")
+    let start = services(regions.launcher.midX)
+    check(start.launcher.width > rest.launcher.width && start.launcher.minX == rest.launcher.minX &&
+          start.launcher.minY == rest.launcher.minY && start.utilities == rest.utilities,
+          "launcher grows inward and upward using the local wave")
+    let w = services(regions.controls.midX)
+    check(w.controls.width > rest.controls.width && w.controls.maxX == rest.controls.maxX &&
+          w.clock.width > rest.clock.width && w.clock.maxX < w.controls.minX &&
+          w.utilities.minX >= 800 - 0.000001,
+          "W and nearby clock grow together within the right space budget")
+    let time = services(regions.clock.midX)
+    check(time.clockScale > 1 && time.clockScale > time.controlsScale &&
+          time.launcher == rest.launcher, "clock uses the same distance-dependent wave")
+    check(services(600).utilities == rest.utilities && services(600).launcher == rest.launcher &&
+          services(regions.launcher.midX, 0).launcher == rest.launcher &&
+          services(regions.clock.midX, 128, 0).utilities == rest.utilities,
+          "distant hover, Off, and zero strength preserve service geometry")
+    let crowded = services(regions.controls.midX, leftLimit: regions.launcher.maxX,
+                           rightLimit: regions.utilities.minX)
+    check(crowded.utilities == rest.utilities, "crowded service geometry does not overlap adjacent targets")
+    for p in stride(from: CGFloat(0), through: 1200, by: 4) {
+        let service = services(p)
+        check(service.launcher.maxX <= 400.000001 && service.utilities.minX >= 799.999999 &&
+              service.clock.maxX <= service.controls.minX && service.controls.maxX <= 1192.000001,
+              "service wave respects horizontal bounds at \(p)")
+    }
     for height in [40.0, 52, 64] {
         let size = CGFloat(DockMagnificationLayout.baseSize(panelHeight: height))
         let item = DockMagnificationLayout.calculate(origins: [0], baseSize: size, maximumSize: 128,

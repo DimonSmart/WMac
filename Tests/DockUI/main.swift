@@ -205,7 +205,7 @@ import AppKit
             check(!bar.acceptsPointer(at: NSPoint(x: 10, y: 120)) &&
                   bar.acceptsPointer(at: NSPoint(x: expanded[expanded.count / 2].midX, y: 100)),
                   "transparent headroom passes clicks while expanded icons remain interactive")
-            check(serviceFrames == [bar.applications, bar.controls, bar.previous, bar.next].map(\.frame) + [bar.clock.frame], "launcher, clock and overflow controls remain stationary")
+            check(serviceFrames == [bar.applications, bar.controls, bar.previous, bar.next].map(\.frame) + [bar.clock.frame], "distant service elements and overflow controls remain stationary")
             bar.render(snapshot)
             check(views.map(\.frame) == expanded, "content and clock refresh preserve active magnification")
             bar.beginMenu()
@@ -221,6 +221,40 @@ import AppKit
             bar.updateMagnification(at: NSPoint(x: -100, y: 300))
             try await Task.sleep(for: .milliseconds(160))
             check(views.map(\.frame) == original, "pointer exit restores original geometry")
+            let launcherBase = bar.applications.frame
+            let clockBase = bar.clock.frame
+            let controlsBase = bar.controls.frame
+            let arrows = [bar.previous.frame, bar.next.frame]
+            bar.updateMagnification(at: NSPoint(x: launcherBase.midX, y: launcherBase.midY))
+            try await Task.sleep(for: .milliseconds(160))
+            let launcherExpanded = bar.applications.frame
+            check(launcherExpanded.width > launcherBase.width && launcherExpanded.minX == launcherBase.minX &&
+                  launcherExpanded.maxY > launcherBase.maxY && bar.launcherTile.frame == launcherExpanded,
+                  "Start grows inward and upward with its soft frost tile")
+            check(bar.acceptsPointer(at: NSPoint(x: launcherExpanded.midX, y: launcherExpanded.maxY - 2)),
+                  "expanded launcher remains interactive above the normal bar")
+            bar.render(snapshot)
+            check(bar.applications.frame == launcherExpanded, "refresh preserves the launcher wave")
+            bar.beginMenu()
+            bar.updateMagnification(at: NSPoint(x: -100, y: 300))
+            bar.render(snapshot)
+            check(bar.applications.frame == launcherExpanded, "launcher popup hold preserves its anchor")
+            bar.endMenu()
+            bar.updateMagnification(at: NSPoint(x: clockBase.midX, y: clockBase.midY))
+            try await Task.sleep(for: .milliseconds(160))
+            check(bar.clock.frame.width > clockBase.width && bar.controls.frame.width > controlsBase.width &&
+                  bar.utilitiesTile.frame.contains(bar.clock.frame) && bar.utilitiesTile.frame.contains(bar.controls.frame),
+                  "clock and W grow without splitting their shared tile")
+            bar.updateMagnification(at: NSPoint(x: controlsBase.midX, y: controlsBase.midY))
+            try await Task.sleep(for: .milliseconds(160))
+            check(bar.controls.frame.width > controlsBase.width && bar.controls.frame.maxX == controlsBase.maxX &&
+                  bar.clock.frame.maxX < bar.controls.frame.minX &&
+                  [bar.previous.frame, bar.next.frame] == arrows,
+                  "W grows inward; the clock and fixed overflow arrows remain separate")
+            bar.updateMagnification(at: NSPoint(x: -100, y: 300))
+            try await Task.sleep(for: .milliseconds(160))
+            check(bar.applications.frame == launcherBase && bar.clock.frame == clockBase &&
+                  bar.controls.frame == controlsBase, "all service elements return to their original frames")
             // A second panel must not inherit the first panel's wave.
             let second = TaskbarPanel(runtime: runtime); panels.append(second)
             second.setFrame(NSRect(x: 0, y: 400, width: 1200, height: 180), display: true)

@@ -1,9 +1,10 @@
 import AppKit
 
 /// One transient native popover can be anchored to any display's launcher.
-@MainActor final class ApplicationSearchController: NSViewController, NSSearchFieldDelegate, NSTableViewDataSource, NSTableViewDelegate {
+@MainActor final class ApplicationSearchController: NSViewController, NSSearchFieldDelegate, NSTableViewDataSource, NSTableViewDelegate, NSPopoverDelegate {
     unowned let runtime: TaskbarDelegate
     private let popover = NSPopover()
+    private weak var anchorBar: TaskbarView?
     private let search = NSSearchField()
     private let table = ApplicationResultsTable()
     private let scroll = NSScrollView()
@@ -18,6 +19,7 @@ import AppKit
         self.runtime = runtime
         super.init(nibName: nil, bundle: nil)
         popover.behavior = .transient; popover.contentViewController = self
+        popover.delegate = self
         runtime.catalog.changed = { [weak self] values in self?.receive(values) }
     }
     required init?(coder: NSCoder) { fatalError() }
@@ -58,10 +60,19 @@ import AppKit
         loadViewIfNeeded()
         state.query = ""; search.stringValue = ""; receive(runtime.catalog.snapshot)
         popover.appearance = button.effectiveAppearance
+        anchorBar = button.superview as? TaskbarView
+        anchorBar?.beginMenu()
         popover.show(relativeTo: button.bounds, of: button, preferredEdge: .maxY)
+        if !popover.isShown { releaseAnchor(); return }
         NSApp.activate(); view.window?.makeKey(); view.window?.makeFirstResponder(search)
         reloadCatalog()
     }
+    private func releaseAnchor() {
+        let bar = anchorBar
+        anchorBar = nil
+        bar?.endMenu()
+    }
+    func popoverDidClose(_ notification: Notification) { releaseAnchor() }
     @objc private func reloadCatalog() {
         refreshTask?.cancel(); state.beginRefresh(); update()
         let urls = runtime.monitor.snapshot.compactMap { $0.definition?.url }

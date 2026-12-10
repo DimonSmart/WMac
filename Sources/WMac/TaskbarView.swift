@@ -28,6 +28,10 @@ import AppKit
     let launcherTile = NSView()
     let utilitiesTile = NSView()
     private let utilityDivider = NSView()
+    private lazy var launcherSymbol = NSImage(systemSymbolName: "square.grid.2x2",
+        accessibilityDescription: tr("Applications", "Приложения"))
+    private var launcherImages: [CGFloat: NSImage] = [:]
+    private var displayedLauncherSymbolSize: CGFloat = 0
     private var buttons: [TaskbarButtonID: ProcessButton] = [:]
     private let insertionMarker = NSView()
     private var applicationItemPitch: CGFloat = 44
@@ -86,7 +90,7 @@ import AppKit
         guard menuDepth == 0, !suspended else { return }
         let icon = orderedIDs.compactMap { buttons[$0] }.first { !$0.isHidden && $0.convert($0.bounds, to: self).contains(point) }
         let inApps = scroll.frame.contains(point) || (enabled && icon != nil)
-        if inApps {
+        if inApps || serviceContains(point) {
             pointerX = point.x
             setStrength(1)
             updateGeometry()
@@ -145,8 +149,12 @@ import AppKit
         let point = convert(window.convertPoint(fromScreen: NSEvent.mouseLocation), from: nil)
         window.ignoresMouseEvents = !acceptsPointer(at: point)
     }
+    private func serviceContains(_ point: NSPoint) -> Bool {
+        applications.frame.contains(point) || controls.frame.contains(point) ||
+            clock.frame.contains(point) || (barRect.contains(point) && utilitiesTile.frame.contains(point))
+    }
     func acceptsPointer(at point: NSPoint) -> Bool {
-        !enabled || barRect.contains(point) || buttons.values.contains {
+        !enabled || barRect.contains(point) || serviceContains(point) || buttons.values.contains {
             !$0.isHidden && $0.convert($0.bounds, to: self).contains(point)
         }
     }
@@ -239,21 +247,6 @@ import AppKit
         applicationItemPitch = max(44, itemWidth + 4)
         let width = CGFloat(orderedIDs.count) * applicationItemPitch
         let regions = PanelRegions(width: bounds.width, contentWidth: width, height: panelHeight, baseHeight: baseHeight)
-        launcherTile.frame = regions.launcher
-        utilitiesTile.frame = regions.utilities
-        for tile in [launcherTile, utilitiesTile] { tile.layer?.cornerRadius = tile.bounds.height / 4 }
-        utilityDivider.frame = NSRect(x: regions.controls.minX - 2, y: regions.controls.minY + 7,
-                                      width: 1, height: regions.controls.height - 14)
-        applications.frame = regions.launcher
-        let symbol = NSImage(systemSymbolName: "square.grid.2x2", accessibilityDescription: tr("Applications", "Приложения"))
-        applications.image = symbol?.withSymbolConfiguration(.init(pointSize: regions.symbolSize, weight: .semibold))
-        controls.frame = regions.controls
-        controls.font = .systemFont(ofSize: regions.symbolSize, weight: .semibold)
-        clock.font = .monospacedDigitSystemFont(ofSize: regions.clockFontSize, weight: .medium)
-        let clockHeight = min(regions.clock.height, clock.fittingSize.height)
-        clock.frame = NSRect(x: regions.clock.minX, y: regions.clock.midY - clockHeight / 2,
-                             width: regions.clock.width, height: clockHeight)
-        updateServiceAppearance()
         scroll.frame = regions.apps; previous.frame = regions.previous; next.frame = regions.next
         previous.isHidden = !regions.overflow; next.isHidden = !regions.overflow
         // Give overflow rows room for a useful wave while retaining scroll access
@@ -263,7 +256,42 @@ import AppKit
         content.setFrameSize(NSSize(width: width + padding * 2, height: max(36, panelHeight - 4)))
         let limit = max(0, content.frame.width - scroll.contentSize.width)
         if scroll.contentView.bounds.minX > limit { scroll.contentView.scroll(to: NSPoint(x: limit, y: 0)) }
-        if !enabled { window?.ignoresMouseEvents = false }
+        if !enabled {
+            animation?.cancel(); animation = nil; strength = 0; pointerX = nil
+            window?.ignoresMouseEvents = false
+        }
+    }
+    private func updateServiceGeometry(_ geometry: ServiceMagnificationLayout, regions: PanelRegions) {
+        launcherTile.frame = geometry.launcher
+        utilitiesTile.frame = geometry.utilities
+        for tile in [launcherTile, utilitiesTile] { tile.layer?.cornerRadius = tile.bounds.height / 4 }
+        applications.frame = geometry.launcher
+        controls.frame = geometry.controls
+        let dividerHeight = min(geometry.clock.height, geometry.controls.height) - 14
+        utilityDivider.frame = NSRect(x: geometry.controls.minX - 2, y: geometry.controls.minY + 7,
+                                      width: 1, height: max(0, dividerHeight))
+
+        let launcherSize = (regions.symbolSize * geometry.launcherScale).rounded()
+        if displayedLauncherSymbolSize != launcherSize {
+            if launcherImages[launcherSize] == nil {
+                launcherImages[launcherSize] = launcherSymbol?.withSymbolConfiguration(
+                    .init(pointSize: launcherSize, weight: .semibold))
+            }
+            applications.image = launcherImages[launcherSize]
+            displayedLauncherSymbolSize = launcherSize
+        }
+        let controlsSize = regions.symbolSize * geometry.controlsScale
+        if controls.font?.pointSize != controlsSize {
+            controls.font = .systemFont(ofSize: controlsSize, weight: .semibold)
+            updateServiceAppearance()
+        }
+        let clockSize = regions.clockFontSize * geometry.clockScale
+        if clock.font?.pointSize != clockSize {
+            clock.font = .monospacedDigitSystemFont(ofSize: clockSize, weight: .medium)
+        }
+        let clockHeight = min(geometry.clock.height, clock.fittingSize.height)
+        clock.frame = NSRect(x: geometry.clock.minX, y: geometry.clock.midY - clockHeight / 2,
+                             width: geometry.clock.width, height: clockHeight)
     }
     private func updateGeometry() {
         guard menuDepth == 0 else { return }
@@ -295,11 +323,24 @@ import AppKit
                 if !button.isHidden { visible.append((button, left)) }
             }
         }
+        let pointer = enabled && !suspended ? pointerX : nil
+        let maximum = CGFloat(runtime.settings.value.maximumIconSize)
+        // Keep the overflow arrows fixed. On an uncongested panel, use the
+        // free space before the first and after the last original app target.
+        let leftLimit = regions.overflow ? regions.previous.minX - 4 :
+            (visible.first.map { $0.1 - 4 } ?? bounds.midX - 2)
+        let rightLimit = regions.overflow ? regions.next.maxX + 4 :
+            (visible.last.map { $0.1 + cellSize + 4 } ?? bounds.midX + 2)
+        let service = ServiceMagnificationLayout.calculate(regions: regions, baseSize: baseSize,
+            maximumSize: maximum, pitch: applicationItemPitch, pointer: pointer, strength: strength,
+            launcherLimit: leftLimit, utilitiesLimit: rightLimit)
+        updateServiceGeometry(service, regions: regions)
         guard enabled else { return }
-        let corridor = regions.appCorridor
+        let lower = max(regions.appCorridor.lowerBound, service.launcher.maxX + 4)
+        let upper = max(lower, min(regions.appCorridor.upperBound, service.utilities.minX - 4))
         let geometry = DockMagnificationLayout.calculate(origins: visible.map { $0.1 }, baseSize: cellSize,
-            maximumSize: cellSize + CGFloat(runtime.settings.value.maximumIconSize) - baseSize, pitch: applicationItemPitch,
-            pointer: suspended ? nil : pointerX, strength: strength, corridor: corridor)
+            maximumSize: maximum, pitch: applicationItemPitch,
+            pointer: pointer, strength: strength, corridor: lower...upper)
         for ((button, _), item) in zip(visible, geometry) {
             // Base target is at least 36pt; expanded target follows actual pixels.
             let width = max(36, item.size + 4)
