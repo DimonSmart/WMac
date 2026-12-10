@@ -6,6 +6,31 @@ var failures = 0
     print("\(condition ? "PASS" : "FAIL") UNIT \(message)")
     if !condition { failures += 1 }
 }
+let thumbnailInstance = InstanceID(pid: 42, startDate: Date(timeIntervalSince1970: 1))
+let thumbnailID = WindowIdentity(instance: thumbnailInstance, axID: UUID(), lifecycle: 1)
+let otherThumbnailID = WindowIdentity(instance: thumbnailInstance, axID: UUID(), lifecycle: 2)
+let recycledThumbnailID = WindowIdentity(instance: InstanceID(pid: 42, startDate: Date(timeIntervalSince1970: 2)), axID: thumbnailID.axID, lifecycle: 1)
+let thumbnailDate = Date(timeIntervalSince1970: 100)
+var thumbnailCache = WindowThumbnailCache<String, Int>(byteLimit: 8)
+thumbnailCache.store("first", identity: thumbnailID, key: 1, date: thumbnailDate, bytes: 4)
+check(thumbnailCache.fresh(thumbnailID, key: 1, now: thumbnailDate.addingTimeInterval(9))?.frame == "first", "fresh thumbnail within TTL")
+check(thumbnailCache.fresh(thumbnailID, key: 2, now: thumbnailDate) == nil &&
+      thumbnailCache.fresh(thumbnailID, key: 1, now: thumbnailDate.addingTimeInterval(11)) == nil &&
+      thumbnailCache.last(thumbnailID)?.frame == "first", "historical frame survives revision changes and freshness expiry")
+check(thumbnailCache.last(recycledThumbnailID) == nil && thumbnailCache.last(otherThumbnailID) == nil, "thumbnail never crosses process lifetime or window identity")
+thumbnailCache.store("second", identity: thumbnailID, key: 2, date: thumbnailDate.addingTimeInterval(1), bytes: 4)
+check(thumbnailCache.bytes == 4 && thumbnailCache.last(thumbnailID)?.frame == "second", "successful capture replaces history without duplicating pixels")
+thumbnailCache.store("other", identity: otherThumbnailID, key: 1, date: thumbnailDate.addingTimeInterval(2), bytes: 4)
+thumbnailCache.store("new", identity: recycledThumbnailID, key: 1, date: thumbnailDate.addingTimeInterval(3), bytes: 4)
+check(thumbnailCache.bytes == 8 && thumbnailCache.last(thumbnailID) == nil, "cache evicts oldest frame at combined budget")
+thumbnailCache.reconcile(instance: thumbnailInstance, windows: [])
+check(thumbnailCache.last(otherThumbnailID) == nil && thumbnailCache.last(recycledThumbnailID) != nil, "complete inventory purges closed windows only in its instance")
+thumbnailCache.purge(live: [])
+check(thumbnailCache.bytes == 0, "process exit removes history")
+thumbnailCache.store("last", identity: thumbnailID, key: 1, bytes: 4)
+thumbnailCache.clear()
+check(thumbnailCache.last(thumbnailID) == nil && thumbnailCache.bytes == 0, "permission or settings clear drops history")
+
 let original = InstanceID(pid: 123, startDate: Date(timeIntervalSince1970: 100))
 let reused = InstanceID(pid: 123, startDate: Date(timeIntervalSince1970: 200))
 check(Set([original, original, reused]).count == 2, "PID reuse produces a different lifetime identity")

@@ -119,3 +119,41 @@ enum WindowMatcher {
         frame.width > 0 && frame.height > 0
     }
 }
+
+
+// One stored image per semantic window. The capture key is only a freshness
+// proof; a different revision never changes the ownership of a historical frame.
+struct WindowThumbnailCache<Frame, CaptureKey: Equatable> {
+    struct Entry {
+        let frame: Frame
+        let key: CaptureKey
+        let date: Date
+        let bytes: Int
+    }
+    private var entries: [WindowIdentity: Entry] = [:]
+    let byteLimit: Int
+    var bytes: Int { entries.values.reduce(0) { $0 + $1.bytes } }
+    func last(_ identity: WindowIdentity) -> Entry? { entries[identity] }
+    func fresh(_ identity: WindowIdentity, key: CaptureKey, now: Date = Date()) -> Entry? {
+        guard let entry = entries[identity], entry.key == key,
+              now.timeIntervalSince(entry.date) < 10 else { return nil }
+        return entry
+    }
+    mutating func store(_ frame: Frame, identity: WindowIdentity, key: CaptureKey, date: Date = Date(), bytes: Int) {
+        guard bytes > 0, bytes <= byteLimit else { return }
+        entries[identity] = Entry(frame: frame, key: key, date: date, bytes: bytes)
+        var remaining = self.bytes
+        for (id, entry) in entries.sorted(by: { $0.value.date < $1.value.date }) where remaining > byteLimit {
+            entries.removeValue(forKey: id)
+            remaining -= entry.bytes
+        }
+    }
+    mutating func purge(live: Set<InstanceID>) {
+        entries = entries.filter { live.contains($0.key.instance) }
+    }
+    // Only call with a complete AX inventory, never a partial or failed read.
+    mutating func reconcile(instance: InstanceID, windows: Set<WindowIdentity>) {
+        entries = entries.filter { $0.key.instance != instance || windows.contains($0.key) }
+    }
+    mutating func clear() { entries.removeAll() }
+}

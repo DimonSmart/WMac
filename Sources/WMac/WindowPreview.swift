@@ -19,6 +19,79 @@ final class WindowPreviewController {
     private var imageTask: Task<Void, Never>?
     private var snapshotTask: Task<Void, Never>?
     private var listenerTask: Task<Void, Never>?
+    private var backgroundTask: Task<Void, Never>?
+    private var activationTask: Task<Void, Never>?
+    private var lastActiveInstance: InstanceID?
+    private var warmCursor = 0
+
+    private var backgroundEnabled: Bool {
+        runtime.settings.ready && runtime.settings.value.showWindowThumbnails &&
+        runtime.settings.value.previewLayout != .list &&
+        runtime.accessibility.trusted && CGPreflightScreenCaptureAccess()
+    }
+
+    func startBackgroundCapture() {
+        guard backgroundTask == nil else { return }
+        backgroundTask = Task { [weak self] in
+            while !Task.isCancelled {
+                if let self { await self.backgroundTick() } else { return }
+                try? await Task.sleep(for: .seconds(3))
+            }
+        }
+    }
+
+    func stopBackgroundCapture() {
+        backgroundTask?.cancel(); backgroundTask = nil
+        activationTask?.cancel(); activationTask = nil
+        thumbnails.clear()
+    }
+
+    private func backgroundTick() async {
+        guard backgroundEnabled else { thumbnails.clear(); return }
+        let ids = runtime.monitor.snapshot.map(\.id)
+        thumbnails.purge(live: Set(ids))
+        guard panel == nil, !ids.isEmpty else { return }
+        if let active = runtime.monitor.activeInstance, activationTask == nil {
+            await captureInBackground(active, focused: true)
+        }
+        guard !Task.isCancelled, backgroundEnabled, panel == nil else { return }
+        // Visit only one additional process per pass, including the active
+        // process so that its other windows can be warmed as well.
+        let id = ids[warmCursor % ids.count]
+        warmCursor = (warmCursor + 1) % ids.count
+        await captureInBackground(id, focused: false)
+    }
+
+    private func captureInBackground(_ id: InstanceID, focused: Bool, beforeMinimize: Bool = false) async {
+        guard !Task.isCancelled, backgroundEnabled, panel == nil,
+              runtime.monitor.running(id) != nil else { return }
+        guard case .windows(let windows, let diagnostics) = await runtime.accessibility.windows(for: id),
+              diagnostics.status != .partial, !Task.isCancelled, backgroundEnabled,
+              panel == nil, runtime.monitor.running(id) != nil else { return }
+        thumbnails.reconcile(instance: id, windows: windows)
+        let candidates = windows.filter { !$0.isMinimized }
+        let target = focused ? candidates.first(where: \.isFocused) : thumbnails.oldest(in: candidates)
+        guard let target else { return }
+        // Warm-up never repeatedly refreshes inactive windows that already have a
+        // recent image. Focus refresh and pre-minimize are allowed to refresh it.
+        if !focused && thumbnails.recentlyCaptured(target) { return }
+        await thumbnails.load(windows, instance: id, accessibility: runtime.accessibility,
+                              visibleIdentities: [target.identity], stillCurrent: { [weak self] in
+            guard let self else { return false }
+            return self.backgroundEnabled && self.panel == nil && self.runtime.monitor.running(id) != nil &&
+                (!focused || beforeMinimize || self.runtime.monitor.activeInstance == id)
+        }, onImage: { _, _, _ in }, onInvalidated: { _ in })
+    }
+
+    // Best effort only: an AX or graphics timeout must never hold up a click.
+    func captureBeforeMinimize(_ id: InstanceID) async {
+        guard backgroundEnabled, panel == nil else { return }
+        let capture = Task { [weak self] in
+            await self?.captureInBackground(id, focused: true, beforeMinimize: true)
+        }
+        try? await Task.sleep(for: .milliseconds(120))
+        capture.cancel()
+    }
     private var listening: (InstanceID, UUID)?
     private var refreshRequest: UInt64 = 0
     private var generation = UUID()
@@ -78,13 +151,31 @@ final class WindowPreviewController {
     func reconcile() {
         let live = Set(runtime.monitor.snapshot.map(\.id))
         thumbnails.purge(live: live)
+        if !backgroundEnabled {
+            thumbnails.clear()
+            activationTask?.cancel(); activationTask = nil
+            lastActiveInstance = nil
+        } else if lastActiveInstance != runtime.monitor.activeInstance {
+            lastActiveInstance = runtime.monitor.activeInstance
+            activationTask?.cancel()
+            if let active = lastActiveInstance {
+                activationTask = Task { [weak self] in
+                    guard let self else { return }
+                    await self.captureInBackground(active, focused: true)
+                    if !Task.isCancelled { self.activationTask = nil }
+                }
+            } else { activationTask = nil }
+        }
         guard let current else { return }
         if (runtime.displays.hidden && !explicitOpen) || !runtime.valid(current) ||
            (source != nil && (source?.window == nil || source?.isHiddenOrHasHiddenAncestor == true)) { close() }
     }
 
     func settingsChanged() {
-        if !runtime.settings.value.showWindowThumbnails || runtime.settings.value.previewLayout == .list { thumbnails.clear() }
+        if !backgroundEnabled {
+            thumbnails.clear()
+            activationTask?.cancel(); activationTask = nil; lastActiveInstance = nil
+        }
         close()
     }
     func updateResources() {
@@ -248,7 +339,7 @@ final class WindowPreviewController {
             self.axEnumerationIncomplete = !latest.complete
             guard let view = self.content else { return }
             if !latest.available {
-                self.imageTask?.cancel(); self.thumbnails.clear(); view.clearImages()
+                self.imageTask?.cancel(); view.clearImages()
                 view.setDataUnavailable(true)
                 view.setPermissionHint(allowImages: !view.listMode && self.runtime.settings.value.showWindowThumbnails,
                                        axTrusted: self.runtime.permissions.trusted)
@@ -262,7 +353,7 @@ final class WindowPreviewController {
                                    axTrusted: self.runtime.permissions.trusted)
             self.fitPreview(view)
             if (!latest.complete && (!wasIncomplete || changed)) || (latest.complete && (changed || recovered)) {
-                self.generation = UUID(); self.imageTask?.cancel(); view.clearImages(); self.thumbnails.clear()
+                self.generation = UUID(); self.imageTask?.cancel(); view.clearImages()
                 if latest.complete { self.startImages(latest.allWindows, instance: id, capture: capture, token: self.generation) }
             }
         }
@@ -562,7 +653,7 @@ final class WindowPreviewCard: NSView {
         previewContent.addSubview(thumbnail)
         picture.frame = thumbnail.bounds
         picture.autoresizingMask = [.width, .height]
-        picture.image = NSImage(systemSymbolName: "macwindow", accessibilityDescription: nil)
+        picture.image = NSRunningApplication(processIdentifier: windowReference.instance.pid)?.icon ?? NSImage(systemSymbolName: "macwindow", accessibilityDescription: nil)
         picture.imageScaling = .scaleProportionallyUpOrDown
         picture.toolTip = tr("Thumbnail unavailable", "Миниатюра недоступна")
         titleField.frame = NSRect(x: 8, y: 27, width: 240, height: 20)
@@ -607,14 +698,18 @@ final class WindowPreviewCard: NSView {
         updateControls(reference)
     }
     func clearImage() {
-        picture.image = NSImage(systemSymbolName: "macwindow", accessibilityDescription: nil)
+        picture.image = NSRunningApplication(processIdentifier: windowReference.instance.pid)?.icon ?? NSImage(systemSymbolName: "macwindow", accessibilityDescription: nil)
         picture.toolTip = tr("Thumbnail unavailable", "Миниатюра недоступна")
         stateField.stringValue = windowReference.isMinimized ? tr("Minimized", "Свёрнуто") : (windowReference.isFocused ? tr("Active", "Активно") : "")
     }
     func show(_ image: NSImage, cached: Bool) {
         picture.image = image
         picture.toolTip = cached ? tr("Previously captured frame", "Предыдущий снимок") : nil
-        if cached { stateField.stringValue = tr("Previous frame", "Предыдущий кадр") }
+        if cached {
+            stateField.stringValue = windowReference.isMinimized
+                ? tr("Minimized · Previous frame", "Свёрнуто · Снимок")
+                : tr("Previous frame", "Предыдущий кадр")
+        }
         else { stateField.stringValue = windowReference.isMinimized ? tr("Minimized", "Свёрнуто") : (windowReference.isFocused ? tr("Active", "Активно") : "") }
     }
 }
@@ -855,8 +950,9 @@ private final class WindowThumbnailService {
         let graphics: CGWindowID
         let frame: [Int]
     }
-    private struct Entry { let image: NSImage; let date: Date; let bytes: Int }
-    private var cache: [Key: Entry] = [:]
+    private var cache = WindowThumbnailCache<NSImage, Key>(byteLimit: 64 * 1024 * 1024)
+    private var cacheEpoch: UInt64 = 0
+    private var inFlight = Set<WindowIdentity>()
     private var activeCaptures = 0
     private var waiting: [CheckedContinuation<Void, Never>] = []
 
@@ -905,11 +1001,20 @@ private final class WindowThumbnailService {
         else { waiting.removeFirst().resume() }
     }
     func clear() {
-        if !cache.isEmpty { diagnose("cacheInvalidated", detail: "reason=explicitOrUnavailable") }
-        cache.removeAll()
+        if cache.bytes > 0 { diagnose("cacheInvalidated", detail: "reason=explicitOrUnavailable") }
+        cacheEpoch &+= 1
+        cache.clear()
     }
-    func purge(live: Set<InstanceID>) {
-        cache = cache.filter { live.contains($0.key.identity.instance) }
+    func purge(live: Set<InstanceID>) { cache.purge(live: live) }
+    func reconcile(instance: InstanceID, windows: [WindowReference]) {
+        cache.reconcile(instance: instance, windows: Set(windows.map(\.identity)))
+    }
+    func oldest(in windows: [WindowReference]) -> WindowReference? {
+        windows.min { (cache.last($0.identity)?.date ?? .distantPast) < (cache.last($1.identity)?.date ?? .distantPast) }
+    }
+    func recentlyCaptured(_ window: WindowReference) -> Bool {
+        guard let entry = cache.last(window.identity) else { return false }
+        return Date().timeIntervalSince(entry.date) < 10
     }
 
     private func processIsCurrent(_ instance: InstanceID) -> Bool {
@@ -988,7 +1093,19 @@ private final class WindowThumbnailService {
             }
             return
         }
-        guard stillCurrent(), processIsCurrent(instance) else { return }
+        guard stillCurrent(), !Task.isCancelled, processIsCurrent(instance) else { return }
+        let epoch = cacheEpoch
+        reconcile(instance: instance, windows: windows)
+        let targets = windows.filter { visibleIdentities?.contains($0.identity) ?? true }
+        // The caller has just completed an AX inventory. Historical pixels were
+        // independently confirmed at capture time; they are not a fresh CG match.
+        for window in targets {
+            if let saved = cache.last(window.identity) {
+                onImage(window, saved.frame, true)
+            }
+        }
+        let pending = targets.filter { !$0.isMinimized || cache.last($0.identity) == nil }
+        guard !pending.isEmpty else { return }
         let started = Date()
         let available: [SCWindow]
         do {
@@ -996,9 +1113,9 @@ private final class WindowThumbnailService {
             available = content.windows.filter { $0.owningApplication?.processID == instance.pid }
         } catch {
             logger.error("ScreenCaptureKit window enumeration failed for process \(instance.pid): \(error.localizedDescription, privacy: .private)")
-            for window in windows {
+            for window in pending {
                 diagnose("graphicsEnumerationUnavailable", window: window)
-                onInvalidated(window)
+                if cache.last(window.identity) == nil { onInvalidated(window) }
             }
             return
         }
@@ -1007,8 +1124,9 @@ private final class WindowThumbnailService {
         let resolutions = WindowMatcher.resolve(windows, to: geometry)
         diagnose("resolutionCompleted", detail: "pid=\(instance.pid) windows=\(windows.count) graphics=\(geometry.count) elapsedMs=\(Int(Date().timeIntervalSince(started) * 1000))")
 
-        for window in windows where visibleIdentities?.contains(window.identity) ?? true {
-            guard !Task.isCancelled, stillCurrent(), processIsCurrent(instance) else { return }
+        for window in pending {
+            guard !Task.isCancelled, stillCurrent(), processIsCurrent(instance), epoch == cacheEpoch,
+                  CGPreflightScreenCaptureAccess() else { return }
             guard let decision = resolutions[window.id],
                   decision.identity == window.identity,
                   decision.observedRevision == window.stateRevision else { continue }
@@ -1016,7 +1134,7 @@ private final class WindowThumbnailService {
                      detail: "outcome=\(String(describing: decision.status)) association=\(decision.associationGeneration)")
             guard case .confirmedGraphicsMatch(let graphicsID) = decision.status,
                   let source = available.first(where: { $0.windowID == graphicsID }) else {
-                onInvalidated(window)
+                if cache.last(window.identity) == nil { onInvalidated(window) }
                 continue
             }
 
@@ -1024,24 +1142,27 @@ private final class WindowThumbnailService {
             let key = Key(identity: window.identity, revision: window.stateRevision, graphics: graphicsID,
                           frame: [Int(frame.minX.rounded()), Int(frame.minY.rounded()),
                                   Int(frame.width.rounded()), Int(frame.height.rounded())])
-            if let saved = cache[key], Date().timeIntervalSince(saved.date) < 10 {
+            if let saved = cache.fresh(window.identity, key: key) {
                 if await currentlyConfirmed(decision, graphicsID: graphicsID, baseline: windows,
                                             instance: instance, accessibility: accessibility, stillCurrent: stillCurrent) {
                     diagnose("captureCacheHit", window: window, candidates: [graphicsID])
-                    onImage(window, saved.image, true)
+                    onImage(window, saved.frame, true)
                 } else {
-                    cache.removeValue(forKey: key)
                     onInvalidated(window)
                     continue
                 }
             }
-            guard stillCurrent(), !Task.isCancelled, processIsCurrent(instance) else { return }
+            guard stillCurrent(), !Task.isCancelled, processIsCurrent(instance),
+                  epoch == cacheEpoch, CGPreflightScreenCaptureAccess() else { return }
+            guard inFlight.insert(window.identity).inserted else { continue }
+            defer { inFlight.remove(window.identity) }
             let config = SCStreamConfiguration()
             let scale = min(440 / max(source.frame.width, 1), 280 / max(source.frame.height, 1), 1)
             config.width = max(1, Int(source.frame.width * scale))
             config.height = max(1, Int(source.frame.height * scale))
             await acquire()
-            guard stillCurrent(), !Task.isCancelled, processIsCurrent(instance) else { release(); return }
+            guard stillCurrent(), !Task.isCancelled, processIsCurrent(instance),
+                  epoch == cacheEpoch, CGPreflightScreenCaptureAccess() else { release(); return }
             let captureStarted = Date()
             diagnose("captureStarted", window: window, candidates: [graphicsID])
             do {
@@ -1053,10 +1174,15 @@ private final class WindowThumbnailService {
                     onInvalidated(window)
                     continue
                 }
+                guard epoch == cacheEpoch, CGPreflightScreenCaptureAccess(), stillCurrent(), !Task.isCancelled else { continue }
+                guard Self.usable(image) else {
+                    diagnose("captureEmpty", window: window, candidates: [graphicsID])
+                    if cache.last(window.identity) == nil { onInvalidated(window) }
+                    continue
+                }
                 let picture = NSImage(cgImage: image, size: NSSize(width: CGFloat(image.width), height: CGFloat(image.height)))
                 let bytes = image.width * image.height * 4
-                cache[key] = Entry(image: picture, date: Date(), bytes: bytes)
-                trim()
+                cache.store(picture, identity: window.identity, key: key, bytes: bytes)
                 diagnose("captureSucceeded", window: window, candidates: [graphicsID],
                          detail: "elapsedMs=\(Int(Date().timeIntervalSince(captureStarted) * 1000))")
                 onImage(window, picture, false)
@@ -1065,7 +1191,26 @@ private final class WindowThumbnailService {
                 logger.error("ScreenCaptureKit capture failed for process \(instance.pid), AX window \(window.id.uuidString, privacy: .public), graphics window \(graphicsID): \(error.localizedDescription, privacy: .private)")
                 diagnose("captureFailed", window: window, candidates: [graphicsID],
                          detail: "elapsedMs=\(Int(Date().timeIntervalSince(captureStarted) * 1000))")
-                onInvalidated(window)
+                if cache.last(window.identity) == nil { onInvalidated(window) }
+            }
+        }
+    }
+
+    // Reject empty/transparent and entirely black frames, which can occur
+    // during minimize animations. A genuinely black window may use its prior
+    // frame instead; never infer identity from pixel contents.
+    private nonisolated static func usable(_ image: CGImage) -> Bool {
+        guard image.width > 1, image.height > 1 else { return false }
+        var pixels = [UInt8](repeating: 0, count: 8 * 8 * 4)
+        return pixels.withUnsafeMutableBytes { raw in
+            guard let context = CGContext(data: raw.baseAddress, width: 8, height: 8,
+                                          bitsPerComponent: 8, bytesPerRow: 32,
+                                          space: CGColorSpaceCreateDeviceRGB(),
+                                          bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue |
+                                              CGBitmapInfo.byteOrder32Big.rawValue) else { return false }
+            context.draw(image, in: CGRect(x: 0, y: 0, width: 8, height: 8))
+            return stride(from: 0, to: raw.count, by: 4).contains {
+                raw[$0 + 3] > 0 && (raw[$0] > 0 || raw[$0 + 1] > 0 || raw[$0 + 2] > 0)
             }
         }
     }
@@ -1085,11 +1230,4 @@ private final class WindowThumbnailService {
         return boundsByID
     }
 
-    private func trim() {
-        var remaining = cache.values.reduce(0) { $0 + $1.bytes }
-        for (key, entry) in cache.sorted(by: { $0.value.date < $1.value.date }) where remaining > 32 * 1024 * 1024 {
-            cache.removeValue(forKey: key)
-            remaining -= entry.bytes
-        }
-    }
 }

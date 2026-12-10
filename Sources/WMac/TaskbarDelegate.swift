@@ -174,6 +174,7 @@ func tr(_ en: String, _ ru: String) -> String {
         }
         updates.start()
         settings.load()
+        previews.startBackgroundCapture()
         pinMutations.load()
         if CommandLine.arguments.contains("--settings") { showSettings() }
     }
@@ -372,6 +373,8 @@ func tr(_ en: String, _ ru: String) -> String {
         let wasActive = coordinator.snapshot.activeInstance == id
             && NSWorkspace.shared.frontmostApplication?.processIdentifier == id.pid
         Task {
+            guard valid(capture) else { return }
+            if wasActive { await previews.captureBeforeMinimize(id) }
             guard valid(capture) else { return }
             let result = await accessibility.switchTo(id, minimizeIfActive: true, isActive: wasActive)
             if result.outcome == .noManageableWindows {
@@ -940,5 +943,5 @@ func tr(_ en: String, _ ru: String) -> String {
         return .terminateLater
     }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
-    func applicationWillTerminate(_ notification: Notification) { resourceTask?.cancel(); projectionTask?.cancel(); previews.close(); dockVisibility.restore(); clock?.invalidate(); monitor.stop(); displays.close(); for token in tokens { NotificationCenter.default.removeObserver(token) } }
+    func applicationWillTerminate(_ notification: Notification) { resourceTask?.cancel(); projectionTask?.cancel(); previews.stopBackgroundCapture(); previews.close(); dockVisibility.restore(); clock?.invalidate(); monitor.stop(); displays.close(); for token in tokens { NotificationCenter.default.removeObserver(token) } }
 }
