@@ -132,6 +132,7 @@ struct WindowThumbnailCache<Frame, CaptureKey: Equatable> {
     }
     private var entries: [WindowIdentity: Entry] = [:]
     let byteLimit: Int
+    init(byteLimit: Int) { self.byteLimit = byteLimit }
     var bytes: Int { entries.values.reduce(0) { $0 + $1.bytes } }
     func last(_ identity: WindowIdentity) -> Entry? { entries[identity] }
     func fresh(_ identity: WindowIdentity, key: CaptureKey, now: Date = Date()) -> Entry? {
