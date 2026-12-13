@@ -139,8 +139,14 @@ enum ScreenPositionSelector {
         let radius = centerRadius(in: bounds)
         let halfBand = halfBandWidth(in: bounds)
         if hypot(dx, dy) <= radius { return .maximize }
-        if abs(dy) <= halfBand { return dx < 0 ? .left : .right }
-        if abs(dx) <= halfBand { return dy < 0 ? .top : .bottom }
+        // Compare with the same absolute coordinates used to draw the guides.
+        // Subtracting the midpoint again can round an exact boundary outside the band.
+        if point.y >= bounds.midY - halfBand && point.y <= bounds.midY + halfBand {
+            return dx < 0 ? .left : .right
+        }
+        if point.x >= bounds.midX - halfBand && point.x <= bounds.midX + halfBand {
+            return dy < 0 ? .top : .bottom
+        }
         if dy < 0 { return dx < 0 ? .topLeft : .topRight }
         return dx < 0 ? .bottomLeft : .bottomRight
     }

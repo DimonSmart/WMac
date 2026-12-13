@@ -658,9 +658,21 @@ for viewport in [CGRect(x: 0, y: 0, width: 244, height: 140), CGRect(x: 0, y: 0,
     check(ScreenPositionSelector.placementOutline(CGRect(x: 0, y: 0, width: 0.5, height: 0.5), in: viewport, inset: 4)?.origin == CGPoint(x: 4, y: 4),
           "edge-aligned quarter has an inset visible outline")
     let band = ScreenPositionSelector.halfBandWidth(in: viewport)
-    check(ScreenPositionSelector.arrangement(at: CGPoint(x: 2, y: viewport.midY + band), in: viewport) == .left &&
-          ScreenPositionSelector.arrangement(at: CGPoint(x: 2, y: viewport.midY + band + 0.1), in: viewport) == .bottomLeft,
-          "drawn band boundary matches hit testing")
+    let boundaries: [(CGPoint, CGPoint, WindowArrangement, WindowArrangement)] = [
+        (CGPoint(x: 2, y: viewport.midY + band), CGPoint(x: 2, y: viewport.midY + band + 0.1), .left, .bottomLeft),
+        (CGPoint(x: 2, y: viewport.midY - band), CGPoint(x: 2, y: viewport.midY - band - 0.1), .left, .topLeft),
+        (CGPoint(x: viewport.maxX - 2, y: viewport.midY + band), CGPoint(x: viewport.maxX - 2, y: viewport.midY + band + 0.1), .right, .bottomRight),
+        (CGPoint(x: viewport.maxX - 2, y: viewport.midY - band), CGPoint(x: viewport.maxX - 2, y: viewport.midY - band - 0.1), .right, .topRight),
+        (CGPoint(x: viewport.midX + band, y: 2), CGPoint(x: viewport.midX + band + 0.1, y: 2), .top, .topRight),
+        (CGPoint(x: viewport.midX - band, y: 2), CGPoint(x: viewport.midX - band - 0.1, y: 2), .top, .topLeft),
+        (CGPoint(x: viewport.midX + band, y: viewport.maxY - 2), CGPoint(x: viewport.midX + band + 0.1, y: viewport.maxY - 2), .bottom, .bottomRight),
+        (CGPoint(x: viewport.midX - band, y: viewport.maxY - 2), CGPoint(x: viewport.midX - band - 0.1, y: viewport.maxY - 2), .bottom, .bottomLeft)
+    ]
+    for (point, outside, half, quarter) in boundaries {
+        check(ScreenPositionSelector.arrangement(at: point, in: viewport) == half &&
+              ScreenPositionSelector.arrangement(at: outside, in: viewport) == quarter,
+              "drawn band boundary matches hit testing for \(half) / \(quarter), width \(viewport.width)")
+    }
 }
 print("UNIT RESULT failures=\(failures)")
 exit(failures == 0 ? 0 : 1)
