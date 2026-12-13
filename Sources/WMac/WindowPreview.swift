@@ -1,6 +1,7 @@
 import AppKit
 import CoreGraphics
 import OSLog
+import QuartzCore
 @preconcurrency import ScreenCaptureKit
 
 @MainActor
@@ -536,12 +537,25 @@ private final class WindowPreviewPanel: NSPanel {
 @MainActor
 final class WindowPositionOverlay: NSView {
     var onArrange: ((WindowArrangement) -> Void)?
+    var onPresentationChanged: ((Bool) -> Void)?
     var enabled = true {
-        didSet { if !enabled { selected = nil; pressed = nil }; needsDisplay = true }
+        didSet {
+            if !enabled {
+                let wasInteractive = isInteractive
+                selected = nil; pressed = nil
+                if wasInteractive { onPresentationChanged?(false) }
+            }
+            needsDisplay = true
+        }
     }
     var currentPlacement: CGRect? {
-        didSet { if oldValue != currentPlacement { needsDisplay = true } }
+        didSet {
+            guard oldValue != currentPlacement else { return }
+            if isInteractive { onPresentationChanged?(false) }
+            needsDisplay = true
+        }
     }
+    var isInteractive: Bool { selected != nil }
     private var selected: WindowArrangement?
     private var pressed: WindowArrangement?
     private var tracking: NSTrackingArea?
@@ -554,19 +568,28 @@ final class WindowPositionOverlay: NSView {
                                   owner: self, userInfo: nil)
         tracking = area; addTrackingArea(area)
     }
-    private func selection(_ event: NSEvent) -> WindowArrangement? {
-        guard enabled else { return nil }
-        return ScreenPositionSelector.arrangement(at: convert(event.locationInWindow, from: nil), in: bounds)
+    // Keep the tracking and hit-test viewport stationary in both presentation modes.
+    func setPointerLocation(_ point: CGPoint?, animated: Bool = true) {
+        let wasInteractive = isInteractive
+        selected = enabled ? point.flatMap { ScreenPositionSelector.arrangement(at: $0, in: bounds) } : nil
+        if !isInteractive { pressed = nil }
+        if wasInteractive != isInteractive { onPresentationChanged?(animated) }
+        needsDisplay = true
+    }
+    private func pointerLocation(_ event: NSEvent) -> CGPoint {
+        convert(event.locationInWindow, from: nil)
     }
     override func mouseEntered(with event: NSEvent) { mouseMoved(with: event) }
-    override func mouseMoved(with event: NSEvent) { selected = selection(event); needsDisplay = true }
-    override func mouseExited(with event: NSEvent) { selected = nil; pressed = nil; needsDisplay = true }
-    override func mouseDown(with event: NSEvent) { pressed = selection(event); selected = pressed; needsDisplay = true }
+    override func mouseMoved(with event: NSEvent) { setPointerLocation(pointerLocation(event)) }
+    override func mouseExited(with event: NSEvent) { setPointerLocation(nil) }
+    override func mouseDown(with event: NSEvent) {
+        setPointerLocation(pointerLocation(event)); pressed = selected
+    }
     override func mouseDragged(with event: NSEvent) { mouseMoved(with: event) }
     override func mouseUp(with event: NSEvent) {
-        let target = selection(event)
+        setPointerLocation(pointerLocation(event))
         defer { pressed = nil }
-        if let target, target == pressed { onArrange?(target) }
+        if let target = selected, target == pressed { onArrange?(target) }
     }
     private func label(_ value: WindowArrangement) -> String {
         switch value {
@@ -582,7 +605,7 @@ final class WindowPositionOverlay: NSView {
         }
     }
     override func draw(_ dirtyRect: NSRect) {
-        guard enabled, bounds.width > 0, bounds.height > 0 else { return }
+        guard enabled, isInteractive, bounds.width > 0, bounds.height > 0 else { return }
         NSGraphicsContext.saveGraphicsState()
         defer { NSGraphicsContext.restoreGraphicsState() }
         NSBezierPath(roundedRect: bounds, xRadius: 5, yRadius: 5).addClip()
@@ -590,17 +613,6 @@ final class WindowPositionOverlay: NSView {
         if let selected, let target = selected.targetFrame(current: bounds, workArea: bounds) {
             NSColor.black.withAlphaComponent(0.18).setFill(); NSBezierPath(rect: bounds).fill()
             NSColor.systemBlue.withAlphaComponent(0.50).setFill(); NSBezierPath(rect: target).fill()
-        }
-
-        // Current geometry is independent of the thumbnail and of the proposed destination.
-        // Draw it before the interactive boundaries, with room for the entire stroke.
-        if let currentPlacement,
-           let rect = ScreenPositionSelector.placementOutline(currentPlacement, in: bounds, inset: 4) {
-            let outline = NSBezierPath(roundedRect: rect, xRadius: 2, yRadius: 2)
-            outline.lineWidth = 4
-            NSColor.black.withAlphaComponent(0.70).setStroke(); outline.stroke()
-            outline.lineWidth = 2
-            NSColor.systemGreen.setStroke(); outline.stroke()
         }
 
         let radius = ScreenPositionSelector.centerRadius(in: bounds)
@@ -693,8 +705,13 @@ final class WindowPreviewCard: NSView {
         thumbnail.frame = listMode ? NSRect(x: 390, y: 6, width: 108, height: 60) :
             NSRect(x: 6, y: 50, width: 244, height: 140)
         previewContent.addSubview(thumbnail)
+        thumbnail.wantsLayer = true
+        thumbnail.layer?.cornerRadius = 5
+        thumbnail.layer?.masksToBounds = true
         picture.frame = thumbnail.bounds
-        picture.autoresizingMask = [.width, .height]
+        picture.wantsLayer = true
+        picture.layer?.cornerRadius = 2
+        picture.layerContentsRedrawPolicy = .duringViewResize
         picture.image = NSRunningApplication(processIdentifier: windowReference.instance.pid)?.icon ?? NSImage(systemSymbolName: "macwindow", accessibilityDescription: nil)
         picture.imageScaling = .scaleProportionallyUpOrDown
         picture.toolTip = tr("Thumbnail unavailable", "Миниатюра недоступна")
@@ -715,6 +732,9 @@ final class WindowPreviewCard: NSView {
             self.operation?(self.windowReference, value)
         }
         thumbnail.addSubview(placement)
+        placement.onPresentationChanged = { [weak self] animated in
+            self?.updatePreviewPresentation(animated: animated)
+        }
         if listMode {
             titleField.frame = NSRect(x: 8, y: 39, width: 374, height: 20)
             stateField.frame = NSRect(x: 8, y: 14, width: 374, height: 17)
@@ -725,6 +745,39 @@ final class WindowPreviewCard: NSView {
     }
     required init?(coder: NSCoder) { fatalError() }
     @objc private func pick() { choose?(windowReference) }
+    private func updatePreviewPresentation(animated: Bool) {
+        let outline = placement.isInteractive
+            ? placement.currentPlacement.flatMap {
+                ScreenPositionSelector.placementOutline($0, in: placement.bounds, inset: 4)
+            } : nil
+        // AX and overlay coordinates start at the top; the containing AppKit view may not.
+        let target = outline.map { placement.convert($0, to: thumbnail) } ?? thumbnail.bounds
+
+        // The frame belongs to the image view itself, so it travels with the image during
+        // animation. Its border is inset by Core Animation and cannot be clipped at an edge.
+        thumbnail.effectiveAppearance.performAsCurrentDrawingAppearance {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            thumbnail.layer?.backgroundColor = placement.isInteractive ? NSColor.controlBackgroundColor.cgColor : NSColor.clear.cgColor
+            picture.layer?.borderColor = NSColor.systemGreen.cgColor
+            picture.layer?.borderWidth = outline == nil ? 0 : 1.5
+            CATransaction.commit()
+        }
+
+        guard picture.frame != target else { return }
+        if animated && window != nil && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = 0.15
+                context.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+                picture.animator().frame = target
+            }
+        } else {
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = 0
+                picture.animator().frame = target
+            }
+        }
+    }
     private func updateControls(_ reference: WindowReference) {
         placement.enabled = reference.frame != nil && !reference.isMinimized
         if !placement.enabled { placement.currentPlacement = nil }
@@ -738,8 +791,8 @@ final class WindowPreviewCard: NSView {
         placement.currentPlacement = ScreenPositionSelector.normalizedPlacement(window: frame, workArea: display.available)
     }
     func invalidatePlacement() {
-        placement.currentPlacement = nil
         placement.enabled = false
+        placement.currentPlacement = nil
     }
     func update(_ reference: WindowReference) {
         if reference.captureState != windowReference.captureState { clearImage() }

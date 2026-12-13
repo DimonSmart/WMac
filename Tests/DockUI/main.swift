@@ -66,10 +66,36 @@ import AppKit
             card.show(NSImage(size: NSSize(width: 1200, height: 800)), cached: false)
             check(overlay.currentPlacement == CGRect(x: 0, y: 0, width: 0.5, height: 0.5),
                   "\(mode): replacing image does not change window placement")
-            check(rect(picture) == expected && rect(overlay) == expected,
-                  "\(mode): asynchronous image replacement preserves alignment")
+            check(rect(picture) == expected && rect(overlay) == expected && !overlay.isInteractive &&
+                  picture.layer?.borderWidth == 0,
+                  "\(mode): idle preview is full-sized and has no placement frame")
+            let pointer = CGPoint(x: overlay.bounds.midX, y: overlay.bounds.midY)
+            overlay.setPointerLocation(pointer, animated: false)
+            let topLeft = CGRect(x: 4, y: 4, width: (expected.width - 8) / 2, height: (expected.height - 8) / 2)
+            let mappedTopLeft = overlay.convert(topLeft, to: card)
+            check(overlay.isInteractive && rect(picture) == mappedTopLeft &&
+                  picture.layer?.borderWidth == 1.5,
+                  "\(mode): hover maps image and border to the top-left quarter")
+            check(rect(overlay) == expected && hit(center) === overlay,
+                  "\(mode): hover leaves all hit targets in the original viewport")
+            let bottomRight = CGRect(x: 0.5, y: 0.5, width: 0.5, height: 0.5)
+            overlay.currentPlacement = bottomRight
+            let mappedBottomRight = overlay.convert(CGRect(x: expected.width / 2, y: expected.height / 2,
+                width: (expected.width - 8) / 2, height: (expected.height - 8) / 2), to: card)
+            check(rect(picture) == mappedBottomRight, "\(mode): live placement change moves image and frame together")
+            card.show(NSImage(size: NSSize(width: 800, height: 1200)), cached: true)
+            check(rect(picture) == mappedBottomRight && picture.imageScaling == .scaleProportionallyUpOrDown,
+                  "\(mode): asynchronous image replacement preserves mapped bounds and aspect-fit scaling")
             card.clearImage()
-            check(rect(picture) == rect(overlay), "\(mode): placeholder preserves alignment")
+            check(rect(picture) == mappedBottomRight, "\(mode): placeholder preserves mapped geometry")
+            card.updatePlacement(displays: [])
+            check(overlay.isInteractive && rect(picture) == expected && picture.layer?.borderWidth == 0,
+                  "\(mode): unknown geometry keeps full preview but allows hover targets")
+            card.updatePlacement(displays: [display])
+            overlay.setPointerLocation(nil, animated: false)
+            check(!overlay.isInteractive && rect(picture) == expected && picture.layer?.borderWidth == 0,
+                  "\(mode): pointer exit restores clean full preview")
+            overlay.setPointerLocation(pointer, animated: false)
             let minimized = WindowReference(
                 id: reference.id, instance: reference.instance, title: reference.title,
                 isMinimized: true, isFocused: false, canMinimize: true,
@@ -78,6 +104,8 @@ import AppKit
             check(overlay.currentPlacement == nil, "\(mode): minimized window has no current outline")
             check(!overlay.enabled && hit(center) === card.focusTarget,
                   "\(mode): disabled selector does not swallow window selection")
+            check(!overlay.isInteractive && rect(picture) == expected && picture.layer?.borderWidth == 0,
+                  "\(mode): minimizing during hover restores clean preview")
         }
     }
 
