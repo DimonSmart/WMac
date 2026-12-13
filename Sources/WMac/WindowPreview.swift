@@ -255,6 +255,7 @@ final class WindowPreviewController {
                                      showInstances: capture.memberIDs.count > 1, listMode: listMode,
                                      showWindows: showWindows, resources: runtime.resourceSummary(capture.memberIDs),
                                      resourceStyle: settings.resourceCardStyle)
+        view.updatePlacements(displays: connectedDisplays())
         view.onOperation = { [weak self] window, operation in self?.operate(window, operation: operation, capture: capture) }
         view.onSelect = { [weak self] window in self?.select(window, capture: capture) }
         view.onEnter = { [weak self] in self?.pointerOnPanel = true; self?.closeTask?.cancel() }
@@ -347,6 +348,7 @@ final class WindowPreviewController {
                 return
             }
             let changed = view.reconcile(latest.windows)
+            view.updatePlacements(displays: self.connectedDisplays())
             view.setDataUnavailable(false)
             view.setEnumerationIncomplete(!latest.complete)
             view.setPermissionHint(allowImages: !view.listMode && self.runtime.settings.value.showWindowThumbnails,
@@ -537,6 +539,9 @@ final class WindowPositionOverlay: NSView {
     var enabled = true {
         didSet { if !enabled { selected = nil; pressed = nil }; needsDisplay = true }
     }
+    var currentPlacement: CGRect? {
+        didSet { if oldValue != currentPlacement { needsDisplay = true } }
+    }
     private var selected: WindowArrangement?
     private var pressed: WindowArrangement?
     private var tracking: NSTrackingArea?
@@ -577,20 +582,57 @@ final class WindowPositionOverlay: NSView {
         }
     }
     override func draw(_ dirtyRect: NSRect) {
-        guard let selected, let target = selected.targetFrame(current: bounds, workArea: bounds) else { return }
+        guard enabled, bounds.width > 0, bounds.height > 0 else { return }
         NSGraphicsContext.saveGraphicsState()
         defer { NSGraphicsContext.restoreGraphicsState() }
         NSBezierPath(roundedRect: bounds, xRadius: 5, yRadius: 5).addClip()
-        NSColor.black.withAlphaComponent(0.18).setFill(); NSBezierPath(rect: bounds).fill()
-        NSColor.systemBlue.withAlphaComponent(0.50).setFill(); NSBezierPath(rect: target).fill()
-        NSColor.white.withAlphaComponent(0.85).setStroke()
-        let cross = NSBezierPath(); cross.lineWidth = 1
-        cross.move(to: NSPoint(x: bounds.midX, y: bounds.minY)); cross.line(to: NSPoint(x: bounds.midX, y: bounds.maxY))
-        cross.move(to: NSPoint(x: bounds.minX, y: bounds.midY)); cross.line(to: NSPoint(x: bounds.maxX, y: bounds.midY))
-        cross.stroke()
+
+        if let selected, let target = selected.targetFrame(current: bounds, workArea: bounds) {
+            NSColor.black.withAlphaComponent(0.18).setFill(); NSBezierPath(rect: bounds).fill()
+            NSColor.systemBlue.withAlphaComponent(0.50).setFill(); NSBezierPath(rect: target).fill()
+        }
+
+        // Current geometry is independent of the thumbnail and of the proposed destination.
+        // Draw it before the interactive boundaries, with room for the entire stroke.
+        if let currentPlacement,
+           let rect = ScreenPositionSelector.placementOutline(currentPlacement, in: bounds, inset: 4) {
+            let outline = NSBezierPath(roundedRect: rect, xRadius: 2, yRadius: 2)
+            outline.lineWidth = 4
+            NSColor.black.withAlphaComponent(0.70).setStroke(); outline.stroke()
+            outline.lineWidth = 2
+            NSColor.systemGreen.setStroke(); outline.stroke()
+        }
+
         let radius = ScreenPositionSelector.centerRadius(in: bounds)
+        let halfBand = ScreenPositionSelector.halfBandWidth(in: bounds)
+        // The two boundaries meet the circumference, never cross the center target.
+        let reach = sqrt(max(0, radius * radius - halfBand * halfBand))
+        let guides = NSBezierPath()
+        for offset in [-halfBand, halfBand] {
+            let y = bounds.midY + offset
+            guides.move(to: NSPoint(x: bounds.minX, y: y))
+            guides.line(to: NSPoint(x: bounds.midX - reach, y: y))
+            guides.move(to: NSPoint(x: bounds.midX + reach, y: y))
+            guides.line(to: NSPoint(x: bounds.maxX, y: y))
+            let x = bounds.midX + offset
+            guides.move(to: NSPoint(x: x, y: bounds.minY))
+            guides.line(to: NSPoint(x: x, y: bounds.midY - reach))
+            guides.move(to: NSPoint(x: x, y: bounds.midY + reach))
+            guides.line(to: NSPoint(x: x, y: bounds.maxY))
+        }
         let center = NSBezierPath(ovalIn: NSRect(x: bounds.midX-radius, y: bounds.midY-radius, width: radius*2, height: radius*2))
-        NSColor.white.withAlphaComponent(0.28).setFill(); center.fill(); center.stroke()
+        NSColor.white.withAlphaComponent(selected == nil ? 0.08 : 0.28).setFill(); center.fill()
+        // The center is a single click target with the same dashed boundary style.
+        for path in [guides, center] {
+            let pattern: [CGFloat] = [4, 3]
+            pattern.withUnsafeBufferPointer { path.setLineDash($0.baseAddress, count: $0.count, phase: 0) }
+            path.lineWidth = 2.5
+            NSColor.black.withAlphaComponent(0.40).setStroke(); path.stroke()
+            path.lineWidth = 1
+            NSColor.white.withAlphaComponent(0.90).setStroke(); path.stroke()
+        }
+
+        guard let selected else { return }
         let title = label(selected) as NSString
         let attrs: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: 10, weight: .medium), .foregroundColor: NSColor.white]
         let size = title.size(withAttributes: attrs)
@@ -685,6 +727,19 @@ final class WindowPreviewCard: NSView {
     @objc private func pick() { choose?(windowReference) }
     private func updateControls(_ reference: WindowReference) {
         placement.enabled = reference.frame != nil && !reference.isMinimized
+        if !placement.enabled { placement.currentPlacement = nil }
+    }
+    func updatePlacement(displays: [WindowReservationDisplay]) {
+        guard placement.enabled, let frame = windowReference.frame,
+              let display = WindowReservationGeometry.bestDisplay(for: frame, in: displays) else {
+            placement.currentPlacement = nil
+            return
+        }
+        placement.currentPlacement = ScreenPositionSelector.normalizedPlacement(window: frame, workArea: display.available)
+    }
+    func invalidatePlacement() {
+        placement.currentPlacement = nil
+        placement.enabled = false
     }
     func update(_ reference: WindowReference) {
         if reference.captureState != windowReference.captureState { clearImage() }
@@ -913,7 +968,11 @@ final class WindowPreviewView: NSView {
     func clearImage(for reference: WindowReference) {
         cards.first(where: { $0.windowReference.captureState == reference.captureState })?.clearImage()
     }
+    func updatePlacements(displays: [WindowReservationDisplay]) {
+        for card in cards { card.updatePlacement(displays: displays) }
+    }
     func setDataUnavailable(_ unavailable: Bool) {
+        if unavailable { for card in cards { card.invalidatePlacement() } }
         info.stringValue = unavailable ? tr("Window data temporarily unavailable; retrying…", "Данные окон временно недоступны; повторяем…") :
             (cards.isEmpty ? tr("No manageable windows", "Нет управляемых окон") : "")
     }
