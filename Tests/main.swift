@@ -639,5 +639,28 @@ for (point, expected) in zones {
 check(ScreenPositionSelector.arrangement(at: CGPoint(x: -1, y: 63), in: selectorBounds) == nil, "outside selector has no action")
 check(ScreenPositionSelector.arrangement(at: .zero, in: .zero) == nil, "empty selector has no action")
 check(ScreenPositionSelector.arrangement(at: CGPoint(x: 54, y: 30), in: CGRect(x: 0, y: 0, width: 108, height: 60)) == .maximize, "compact selector retains central hit target")
+// Actual placement projection uses AX coordinates, not the last arrangement command.
+let placementArea = CGRect(x: -1600, y: -120, width: 1600, height: 900)
+let placementQuarter = CGRect(x: -1600, y: -120, width: 800, height: 450)
+check(ScreenPositionSelector.normalizedPlacement(window: placementQuarter, workArea: placementArea) ==
+      CGRect(x: 0, y: 0, width: 0.5, height: 0.5), "placement projects upper-left quarter on negative-origin display")
+check(ScreenPositionSelector.normalizedPlacement(window: CGRect(x: -1200, y: 60, width: 640, height: 360), workArea: placementArea) ==
+      CGRect(x: 0.25, y: 0.2, width: 0.4, height: 0.4), "placement projects arbitrary position and size")
+check(ScreenPositionSelector.normalizedPlacement(window: CGRect(x: -1800, y: -220, width: 600, height: 550), workArea: placementArea) ==
+      CGRect(x: 0, y: 0, width: 0.25, height: 0.5), "placement clips to visible working area")
+check(ScreenPositionSelector.normalizedPlacement(window: .zero, workArea: placementArea) == nil, "missing window geometry has no outline")
+check(ScreenPositionSelector.normalizedPlacement(window: placementQuarter, workArea: .zero) == nil, "missing work area has no outline")
+check(ScreenPositionSelector.normalizedPlacement(window: CGRect(x: 100, y: 100, width: 100, height: 100), workArea: placementArea) == nil, "outside window has no outline")
+let fullPlacement = CGRect(x: 0, y: 0, width: 1, height: 1)
+for viewport in [CGRect(x: 0, y: 0, width: 244, height: 140), CGRect(x: 0, y: 0, width: 108, height: 60)] {
+    check(ScreenPositionSelector.placementOutline(fullPlacement, in: viewport, inset: 4) == viewport.insetBy(dx: 4, dy: 4),
+          "full placement outline keeps its entire stroke inside viewport")
+    check(ScreenPositionSelector.placementOutline(CGRect(x: 0, y: 0, width: 0.5, height: 0.5), in: viewport, inset: 4)?.origin == CGPoint(x: 4, y: 4),
+          "edge-aligned quarter has an inset visible outline")
+    let band = ScreenPositionSelector.halfBandWidth(in: viewport)
+    check(ScreenPositionSelector.arrangement(at: CGPoint(x: 2, y: viewport.midY + band), in: viewport) == .left &&
+          ScreenPositionSelector.arrangement(at: CGPoint(x: 2, y: viewport.midY + band + 0.1), in: viewport) == .bottomLeft,
+          "drawn band boundary matches hit testing")
+}
 print("UNIT RESULT failures=\(failures)")
 exit(failures == 0 ? 0 : 1)

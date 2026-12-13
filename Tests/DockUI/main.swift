@@ -55,7 +55,17 @@ import AppKit
                 check(hit(NSPoint(x: frame.midX, y: frame.midY)) === card.focusTarget,
                       "\(mode): clicking the title still selects the window")
             } else { check(false, "\(mode): title exists") }
+            let area = CGRect(x: 0, y: 0, width: 2400, height: 1600)
+            let display = WindowReservationDisplay(id: 1, frame: area, visible: area, available: area, appKitAvailable: area)
+            card.updatePlacement(displays: [display])
+            check(overlay.currentPlacement == CGRect(x: 0, y: 0, width: 0.5, height: 0.5),
+                  "\(mode): outline tracks the actual window independently of the thumbnail")
+            card.updatePlacement(displays: [])
+            check(overlay.currentPlacement == nil, "\(mode): unavailable display hides outline")
+            card.updatePlacement(displays: [display])
             card.show(NSImage(size: NSSize(width: 1200, height: 800)), cached: false)
+            check(overlay.currentPlacement == CGRect(x: 0, y: 0, width: 0.5, height: 0.5),
+                  "\(mode): replacing image does not change window placement")
             check(rect(picture) == expected && rect(overlay) == expected,
                   "\(mode): asynchronous image replacement preserves alignment")
             card.clearImage()
@@ -65,6 +75,7 @@ import AppKit
                 isMinimized: true, isFocused: false, canMinimize: true,
                 frame: reference.frame, lifecycle: reference.lifecycle, canClose: true)
             card.update(minimized)
+            check(overlay.currentPlacement == nil, "\(mode): minimized window has no current outline")
             check(!overlay.enabled && hit(center) === card.focusTarget,
                   "\(mode): disabled selector does not swallow window selection")
         }

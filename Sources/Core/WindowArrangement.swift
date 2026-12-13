@@ -130,14 +130,14 @@ struct WindowReservationDisplay: Equatable {
 }
 
 // Coordinates have a top-left origin, like the AX arrangement geometry.
-// The visible cross is only a hairline; hit targets are wider.
+// The dashed boundaries and hit targets share the same dimensions.
 enum ScreenPositionSelector {
     static func arrangement(at point: CGPoint, in bounds: CGRect) -> WindowArrangement? {
         guard bounds.width.isFinite, bounds.height.isFinite, bounds.width > 0, bounds.height > 0,
               point.x.isFinite, point.y.isFinite, bounds.contains(point) else { return nil }
         let dx = point.x - bounds.midX, dy = point.y - bounds.midY
-        let radius = min(20, min(bounds.width, bounds.height) * 0.26)
-        let halfBand = min(8, radius * 0.45)
+        let radius = centerRadius(in: bounds)
+        let halfBand = halfBandWidth(in: bounds)
         if hypot(dx, dy) <= radius { return .maximize }
         if abs(dy) <= halfBand { return dx < 0 ? .left : .right }
         if abs(dx) <= halfBand { return dy < 0 ? .top : .bottom }
@@ -147,5 +147,40 @@ enum ScreenPositionSelector {
 
     static func centerRadius(in bounds: CGRect) -> CGFloat {
         min(20, min(bounds.width, bounds.height) * 0.26)
+    }
+
+    static func halfBandWidth(in bounds: CGRect) -> CGFloat {
+        min(8, centerRadius(in: bounds) * 0.45)
+    }
+
+    /// The visible portion of the actual window in the monitor's arrangement work area.
+    /// Both rectangles use global AX (top-left) coordinates.
+    static func normalizedPlacement(window: CGRect, workArea: CGRect) -> CGRect? {
+        guard [window, workArea].allSatisfy({
+            !$0.isNull && !$0.isInfinite && $0.minX.isFinite && $0.minY.isFinite &&
+                $0.width.isFinite && $0.height.isFinite && $0.width > 0 && $0.height > 0 &&
+                $0.maxX.isFinite && $0.maxY.isFinite
+        }) else { return nil }
+        let visible = window.intersection(workArea)
+        guard !visible.isNull, !visible.isEmpty else { return nil }
+        return CGRect(x: (visible.minX - workArea.minX) / workArea.width,
+                      y: (visible.minY - workArea.minY) / workArea.height,
+                      width: visible.width / workArea.width, height: visible.height / workArea.height)
+    }
+
+    /// Keep the entire stroke (including its contrast outline) inside the rounded viewport.
+    /// An inset mapping preserves the relative geometry, including edge-aligned windows.
+    static func placementOutline(_ normalized: CGRect, in bounds: CGRect, inset: CGFloat = 3) -> CGRect? {
+        guard !normalized.isNull, !normalized.isInfinite, !normalized.isEmpty,
+              normalized.minX >= 0, normalized.minY >= 0,
+              normalized.maxX <= 1 + 1e-9, normalized.maxY <= 1 + 1e-9,
+              inset.isFinite, inset >= 0,
+              bounds.width.isFinite, bounds.height.isFinite,
+              bounds.width > 2 * inset, bounds.height > 2 * inset else { return nil }
+        let inner = bounds.insetBy(dx: inset, dy: inset)
+        return CGRect(x: inner.minX + normalized.minX * inner.width,
+                      y: inner.minY + normalized.minY * inner.height,
+                      width: min(normalized.width, 1 - normalized.minX) * inner.width,
+                      height: min(normalized.height, 1 - normalized.minY) * inner.height)
     }
 }
