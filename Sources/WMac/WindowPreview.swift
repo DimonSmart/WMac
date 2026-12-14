@@ -1062,7 +1062,12 @@ private final class WindowThumbnailService {
         let graphics: CGWindowID
         let frame: [Int]
     }
+    private struct GraphicsSnapshot {
+        let windows: [GraphicalWindow]
+        let available: Bool
+    }
     private var cache = WindowThumbnailCache<NSImage, Key>(byteLimit: 64 * 1024 * 1024)
+    private var matchHistories: [InstanceID: WindowMatchHistory] = [:]
     private var cacheEpoch: UInt64 = 0
     private var inFlight = Set<WindowIdentity>()
     private var activeCaptures = 0
@@ -1116,10 +1121,17 @@ private final class WindowThumbnailService {
         if cache.bytes > 0 { diagnose("cacheInvalidated", detail: "reason=explicitOrUnavailable") }
         cacheEpoch &+= 1
         cache.clear()
+        matchHistories.removeAll()
     }
-    func purge(live: Set<InstanceID>) { cache.purge(live: live) }
+    func purge(live: Set<InstanceID>) {
+        cache.purge(live: live)
+        matchHistories = matchHistories.filter { live.contains($0.key) }
+    }
     func reconcile(instance: InstanceID, windows: [WindowReference]) {
         cache.reconcile(instance: instance, windows: Set(windows.map(\.identity)))
+        var history = matchHistories[instance, default: WindowMatchHistory()]
+        history.reconcile(instance: instance, windows: windows)
+        matchHistories[instance] = history
     }
     func oldest(in windows: [WindowReference]) -> WindowReference? {
         windows.min { (cache.last($0.identity)?.date ?? .distantPast) < (cache.last($1.identity)?.date ?? .distantPast) }
@@ -1134,17 +1146,19 @@ private final class WindowThumbnailService {
         return ProcessLifetime.startDate(for: app) == instance.startDate
     }
 
-    private func graphics(for instance: InstanceID, from available: [SCWindow]) async -> [GraphicalWindow] {
+    private func graphics(for instance: InstanceID, from available: [SCWindow]) async -> GraphicsSnapshot {
         // AXPosition and kCGWindowBounds share global top-left screen coordinates;
         // SCWindow.frame is not used for matching (particularly on secondary displays).
         let bounds = await Task.detached(priority: .utility) {
             Self.globalWindowBounds(processID: instance.pid)
         }.value
-        return available.compactMap { source in
+        guard let bounds else { return GraphicsSnapshot(windows: [], available: false) }
+        let windows: [GraphicalWindow] = available.compactMap { source -> GraphicalWindow? in
             guard let frame = bounds[source.windowID] else { return nil }
             return GraphicalWindow(id: source.windowID, title: source.title ?? "", frame: frame,
                                    processID: source.owningApplication?.processID)
         }
+        return GraphicsSnapshot(windows: windows, available: true)
     }
 
     // Every asynchronous result, including a cache hit, requires a *fresh* AX
@@ -1163,7 +1177,6 @@ private final class WindowThumbnailService {
         guard case .windows(let latest, let diagnostics) = refreshed,
               diagnostics.status != .partial, latest.count == baseline.count,
               Set(latest.map(\.identity)) == Set(baseline.map(\.identity)),
-              latest.allSatisfy({ now in baseline.contains { $0.captureState == now.captureState } }),
               let current = latest.first(where: { $0.identity == resolution.identity }),
               current.stateRevision == resolution.observedRevision else {
             diagnose("staleAXState", window: baseline.first(where: { $0.identity == resolution.identity }))
@@ -1178,8 +1191,15 @@ private final class WindowThumbnailService {
             return false
         }
         guard stillCurrent(), !Task.isCancelled, processIsCurrent(instance) else { return false }
-        let geometry = await graphics(for: instance, from: updatedGraphics)
-        let latestMatches = WindowMatcher.resolve(latest, to: geometry)
+        let graphics = await graphics(for: instance, from: updatedGraphics)
+        guard graphics.available else {
+            diagnose("graphicsEnumerationUnavailable", window: current)
+            return false
+        }
+        var history = matchHistories[instance, default: WindowMatchHistory()]
+        let latestMatches = history.resolve(instance: instance, windows: latest, to: graphics.windows,
+                                             inventoryComplete: true, sourcesAvailable: true)
+        matchHistories[instance] = history
         guard let decision = latestMatches[current.id],
               decision.identity == resolution.identity,
               decision.observedRevision == resolution.observedRevision,
@@ -1232,9 +1252,19 @@ private final class WindowThumbnailService {
             return
         }
         guard stillCurrent(), processIsCurrent(instance) else { return }
-        let geometry = await graphics(for: instance, from: available)
-        let resolutions = WindowMatcher.resolve(windows, to: geometry)
-        diagnose("resolutionCompleted", detail: "pid=\(instance.pid) windows=\(windows.count) graphics=\(geometry.count) elapsedMs=\(Int(Date().timeIntervalSince(started) * 1000))")
+        let graphics = await graphics(for: instance, from: available)
+        guard graphics.available else {
+            for window in pending {
+                diagnose("graphicsEnumerationUnavailable", window: window, detail: "source=CoreGraphics")
+                if cache.last(window.identity) == nil { onInvalidated(window) }
+            }
+            return
+        }
+        var history = matchHistories[instance, default: WindowMatchHistory()]
+        let resolutions = history.resolve(instance: instance, windows: windows, to: graphics.windows,
+                                           inventoryComplete: true, sourcesAvailable: true)
+        matchHistories[instance] = history
+        diagnose("resolutionCompleted", detail: "pid=\(instance.pid) windows=\(windows.count) graphics=\(graphics.windows.count) elapsedMs=\(Int(Date().timeIntervalSince(started) * 1000))")
 
         for window in pending {
             guard !Task.isCancelled, stillCurrent(), processIsCurrent(instance), epoch == cacheEpoch,
@@ -1250,7 +1280,7 @@ private final class WindowThumbnailService {
                 continue
             }
 
-            let frame = geometry.first(where: { $0.id == graphicsID })?.frame ?? source.frame
+            let frame = graphics.windows.first(where: { $0.id == graphicsID })?.frame ?? source.frame
             let key = Key(identity: window.identity, revision: window.stateRevision, graphics: graphicsID,
                           frame: [Int(frame.minX.rounded()), Int(frame.minY.rounded()),
                                   Int(frame.width.rounded()), Int(frame.height.rounded())])
@@ -1327,8 +1357,8 @@ private final class WindowThumbnailService {
         }
     }
 
-    private nonisolated static func globalWindowBounds(processID: pid_t) -> [CGWindowID: CGRect] {
-        guard let entries = CGWindowListCopyWindowInfo(.optionAll, kCGNullWindowID) as? [[String: Any]] else { return [:] }
+    private nonisolated static func globalWindowBounds(processID: pid_t) -> [CGWindowID: CGRect]? {
+        guard let entries = CGWindowListCopyWindowInfo(.optionAll, kCGNullWindowID) as? [[String: Any]] else { return nil }
         var boundsByID: [CGWindowID: CGRect] = [:]
         for entry in entries {
             guard (entry[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == processID,

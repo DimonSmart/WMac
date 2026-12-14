@@ -555,6 +555,89 @@ check(WindowMatcher.resolve([previewOne], to: graphics, sourcesAvailable: false)
 let foreign = GraphicalWindow(id: 99, title: "Same", frame: previewOne.frame!, processID: windowInstance.pid + 1)
 check(WindowMatcher.match([previewOne], to: [foreign])[previewOne.id] == .unmatched,
       "graphical windows from another PID cannot be used")
+let edgeFrame = CGRect(x: 350, y: 120, width: 900, height: 650)
+let edgeAX = WindowReference(id: UUID(), instance: windowInstance, title: "Release notes — Microsoft Edge",
+                             isMinimized: false, isFocused: true, canMinimize: true, frame: edgeFrame)
+let edgeSC = GraphicalWindow(id: 142, title: "Release notes", frame: edgeFrame, processID: windowInstance.pid)
+let edgeResolution = WindowMatcher.resolve([edgeAX], to: [edgeSC])[edgeAX.id]
+check(edgeResolution?.status == .confirmedGraphicsMatch(142) &&
+      edgeResolution?.reason == .uniqueTitlePrefixAndGeometry,
+      "raw UTF-16 title prefix handles a browser-added title suffix")
+let longAX = WindowReference(id: UUID(), instance: windowInstance,
+                             title: String(repeating: "A", count: 40) + " page title " + String(repeating: "Z", count: 50),
+                             isMinimized: false, isFocused: false, canMinimize: true, frame: edgeFrame)
+let truncatedSC = GraphicalWindow(id: 143, title: String(repeating: "A", count: 24) + "…" + String(repeating: "Z", count: 20),
+                                  frame: edgeFrame, processID: windowInstance.pid)
+check(WindowMatcher.resolve([longAX], to: [truncatedSC])[longAX.id]?.reason == .uniqueGeometry,
+      "a uniquely exact frame handles a title truncated in the middle")
+let missingTitle = WindowReference(id: UUID(), instance: windowInstance, title: "",
+                                   isMinimized: false, isFocused: false, canMinimize: true, frame: edgeFrame)
+check(WindowMatcher.resolve([missingTitle], to: [truncatedSC])[missingTitle.id]?.reason == .uniqueGeometry,
+      "a missing AX title can use globally unique exact geometry")
+let nearFrame = CGRect(x: edgeFrame.minX + 1, y: edgeFrame.minY, width: edgeFrame.width, height: edgeFrame.height)
+let nearImage = GraphicalWindow(id: 144, title: edgeAX.title, frame: nearFrame, processID: windowInstance.pid)
+check(WindowMatcher.resolve([edgeAX], to: [nearImage])[edgeAX.id]?.reason == .geometryMismatch,
+      "near geometry inside former tolerances is not treated as an exact identity")
+let collocatedAXA = WindowReference(id: UUID(), instance: windowInstance, title: "Identical",
+                                    isMinimized: false, isFocused: false, canMinimize: true, frame: edgeFrame)
+let collocatedAXB = WindowReference(id: UUID(), instance: windowInstance, title: "Identical",
+                                    isMinimized: false, isFocused: false, canMinimize: true, frame: edgeFrame)
+let collocatedImages = [GraphicalWindow(id: 145, title: "Identical", frame: edgeFrame),
+                        GraphicalWindow(id: 146, title: "Identical", frame: edgeFrame)]
+let collocatedResults = WindowMatcher.resolve([collocatedAXA, collocatedAXB], to: collocatedImages)
+check(collocatedResults[collocatedAXA.id]?.status == .ambiguous &&
+      collocatedResults[collocatedAXB.id]?.status == .ambiguous,
+      "identical titles and geometry remain ambiguous across multiple windows")
+let composed = "é"
+let decomposed = "e\u{301}"
+let unicodeAX = WindowReference(id: UUID(), instance: windowInstance, title: composed,
+                                isMinimized: false, isFocused: false, canMinimize: true, frame: edgeFrame)
+let unicodeResolution = WindowMatcher.resolve([unicodeAX], to: [
+    GraphicalWindow(id: 147, title: decomposed, frame: edgeFrame),
+    GraphicalWindow(id: 148, title: "Other", frame: edgeFrame)
+])[unicodeAX.id]
+check(unicodeResolution?.status == .ambiguous,
+      "canonical Unicode equivalence is not silently normalized into a title match")
+let duplicateIDResolution = WindowMatcher.resolve([edgeAX], to: [
+    GraphicalWindow(id: 150, title: edgeAX.title, frame: edgeFrame),
+    GraphicalWindow(id: 150, title: edgeAX.title, frame: edgeFrame)
+])[edgeAX.id]
+check(duplicateIDResolution?.status == .ambiguous && duplicateIDResolution?.reason == .duplicateGraphicsID,
+      "duplicate public graphics IDs are withheld instead of being selected arbitrarily")
+
+var matchHistory = WindowMatchHistory()
+let historyImage = GraphicalWindow(id: 149, title: "Initial", frame: edgeFrame, processID: windowInstance.pid)
+let historyInitial = matchHistory.resolve(instance: windowInstance, windows: [edgeAX], to: [historyImage], inventoryComplete: true)
+check(historyInitial[edgeAX.id]?.status == .confirmedGraphicsMatch(149),
+      "a complete inventory records an initially confirmed public graphics ID")
+let unavailableHistory = matchHistory.resolve(instance: windowInstance, windows: [edgeAX], to: [], inventoryComplete: false)
+check(unavailableHistory[edgeAX.id]?.status == .unavailable,
+      "an incomplete inventory is reported unavailable without pruning matching history")
+let changedIdentityState = WindowReference(id: edgeAX.id, instance: edgeAX.instance, title: "Completely changed",
+                                           isMinimized: false, isFocused: false, canMinimize: true,
+                                           frame: CGRect(x: 370, y: 135, width: 920, height: 680),
+                                           lifecycle: edgeAX.lifecycle, stateRevision: edgeAX.stateRevision + 1)
+let changedGraphicsState = GraphicalWindow(id: 149, title: "A third value", frame: changedIdentityState.frame!, processID: windowInstance.pid)
+let retainedResolution = matchHistory.resolve(instance: windowInstance, windows: [changedIdentityState],
+                                              to: [changedGraphicsState], inventoryComplete: true)[changedIdentityState.id]
+check(retainedResolution?.status == .confirmedGraphicsMatch(149) &&
+      retainedResolution?.reason == .retainedAssociation,
+      "confirmed identity survives title and geometry changes while its public ID remains present")
+_ = matchHistory.resolve(instance: windowInstance, windows: [], to: [], inventoryComplete: true)
+let recreatedResolution = matchHistory.resolve(instance: windowInstance, windows: [changedIdentityState],
+                                               to: [changedGraphicsState], inventoryComplete: true)[changedIdentityState.id]
+check(recreatedResolution?.reason == .uniqueGeometry,
+      "a complete snapshot that removes an AX window prunes its retained association")
+var newLifetimeHistory = WindowMatchHistory()
+let reusedProcessLifetime = InstanceID(pid: windowInstance.pid, startDate: windowInstance.startDate.addingTimeInterval(60))
+let newLifetimeWindow = WindowReference(id: edgeAX.id, instance: reusedProcessLifetime, title: "Renamed window",
+                                        isMinimized: false, isFocused: false, canMinimize: true, frame: edgeFrame)
+let newLifetimeImage = GraphicalWindow(id: 149, title: "Different source title", frame: edgeFrame,
+                                       processID: reusedProcessLifetime.pid)
+let newLifetimeResolution = newLifetimeHistory.resolve(instance: reusedProcessLifetime, windows: [newLifetimeWindow],
+                                                       to: [newLifetimeImage], inventoryComplete: true)[newLifetimeWindow.id]
+check(newLifetimeResolution?.reason == .uniqueGeometry,
+      "a process lifetime starts with fresh matching history even when its PID is reused")
 let changedTitle = WindowReference(id: previewOne.id, instance: previewOne.instance, title: "Renamed",
                                    isMinimized: false, isFocused: true, canMinimize: true,
                                    frame: previewOne.frame, lifecycle: 7, stateRevision: 2)

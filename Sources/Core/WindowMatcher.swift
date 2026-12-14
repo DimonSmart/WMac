@@ -26,7 +26,11 @@ enum GraphicsMatchStatus: Equatable, Sendable {
 
 enum GraphicsMatchReason: String, Sendable {
     case uniqueTitleAndGeometry
+    case uniqueTitlePrefixAndGeometry
+    case uniqueGeometry
+    case retainedAssociation
     case unavailableSource
+    case incompleteInventory
     case invalidAXGeometry
     case missingAXTitle
     case noGraphicsWindows
@@ -47,59 +51,15 @@ struct GraphicsResolution: Sendable {
 }
 
 enum WindowMatcher {
-    // All inputs must belong to this lifetime. A capture caller additionally
-    // verifies that the OS process still has the same PID and launch date.
+    // Stateless entry point retained for small callers and tests. The preview
+    // service uses WindowMatchHistory so a confirmed public ID survives title
+    // and geometry changes while that source remains present.
     static func resolve(_ windows: [WindowReference], to images: [GraphicalWindow],
                         sourcesAvailable: Bool = true) -> [UUID: GraphicsResolution] {
-        let generation = UUID()
-        let process = windows.first?.instance
-        let graphics = images.filter { image in
-            image.processID == nil || image.processID == process?.pid
-        }
-        var candidates: [UUID: [CGWindowID]] = [:]
-        for window in windows {
-            guard window.instance == process, let frame = window.frame, valid(frame), !window.title.isEmpty else {
-                candidates[window.id] = []
-                continue
-            }
-            candidates[window.id] = graphics.filter { image in
-                valid(image.frame) && !image.title.isEmpty && image.title == window.title &&
-                abs(frame.minX - image.frame.minX) <= 12 &&
-                abs(frame.minY - image.frame.minY) <= 12 &&
-                abs(frame.width - image.frame.width) <= 28 &&
-                abs(frame.height - image.frame.height) <= 28
-            }.map(\.id)
-        }
-
-        var result: [UUID: GraphicsResolution] = [:]
-        for window in windows {
-            let choices = candidates[window.id] ?? []
-            let status: GraphicsMatchStatus
-            let reason: GraphicsMatchReason
-            if !sourcesAvailable {
-                status = .unavailable; reason = .unavailableSource
-            } else if window.frame.map(valid) != true {
-                status = .semanticOnly; reason = .invalidAXGeometry
-            } else if window.title.isEmpty {
-                status = .semanticOnly; reason = .missingAXTitle
-            } else if graphics.isEmpty {
-                status = .semanticOnly; reason = .noGraphicsWindows
-            } else if choices.isEmpty {
-                status = .semanticOnly
-                reason = graphics.contains(where: { $0.title == window.title }) ? .geometryMismatch : .titleMismatch
-            } else if choices.count != 1 {
-                status = .ambiguous
-                reason = Set(choices).count != choices.count ? .duplicateGraphicsID : .multipleGraphicsCandidates
-            } else if candidates.contains(where: { $0.key != window.id && $0.value.contains(choices[0]) }) {
-                status = .ambiguous; reason = .sharedGraphicsCandidate
-            } else {
-                status = .confirmedGraphicsMatch(choices[0]); reason = .uniqueTitleAndGeometry
-            }
-            result[window.id] = GraphicsResolution(identity: window.identity, observedRevision: window.stateRevision,
-                                                   associationGeneration: generation, status: status,
-                                                   reason: reason, candidateIDs: choices)
-        }
-        return result
+        guard let instance = windows.first?.instance else { return [:] }
+        var history = WindowMatchHistory()
+        return history.resolve(instance: instance, windows: windows, to: images,
+                               inventoryComplete: true, sourcesAvailable: sourcesAvailable)
     }
 
     // Preserve the existing small public test surface.
@@ -113,10 +73,173 @@ enum WindowMatcher {
         }
     }
 
-    private static func valid(_ frame: CGRect) -> Bool {
+    fileprivate static func valid(_ frame: CGRect) -> Bool {
         frame.minX.isFinite && frame.minY.isFinite &&
         frame.width.isFinite && frame.height.isFinite &&
         frame.width > 0 && frame.height > 0
+    }
+
+    fileprivate static func sameRawString(_ lhs: String, _ rhs: String) -> Bool {
+        lhs.utf16.elementsEqual(rhs.utf16)
+    }
+
+    fileprivate static func rawPrefix(_ lhs: String, _ rhs: String) -> Bool {
+        let left = Array(lhs.utf16), right = Array(rhs.utf16)
+        guard !left.isEmpty, !right.isEmpty, left != right else { return false }
+        return left.starts(with: right) || right.starts(with: left)
+    }
+}
+
+// A confirmed association belongs to the AX identity and process lifetime,
+// not to the current title or rectangle. It is forgotten only when a complete
+// AX inventory removes that identity or a complete graphics inventory removes
+// the public source ID. Incomplete/failed reads never prune prior evidence.
+struct WindowMatchHistory {
+    private var associations: [WindowIdentity: CGWindowID] = [:]
+
+    mutating func reconcile(instance: InstanceID, windows: [WindowReference]) {
+        let live = Set(windows.filter { $0.instance == instance }.map(\.identity))
+        associations = associations.filter { $0.key.instance != instance || live.contains($0.key) }
+    }
+
+    mutating func resolve(instance: InstanceID, windows: [WindowReference], to images: [GraphicalWindow],
+                          inventoryComplete: Bool, sourcesAvailable: Bool = true) -> [UUID: GraphicsResolution] {
+        let generation = UUID()
+        guard inventoryComplete, sourcesAvailable else {
+            let reason: GraphicsMatchReason = inventoryComplete ? .unavailableSource : .incompleteInventory
+            var unavailable: [UUID: GraphicsResolution] = [:]
+            for window in windows {
+                unavailable[window.id] = resolution(window, generation: generation, status: .unavailable,
+                                                    reason: reason, candidates: [])
+            }
+            return unavailable
+        }
+
+        let scopedWindows = windows.filter { $0.instance == instance }
+        let scopedImages = images.filter { $0.processID == nil || $0.processID == instance.pid }
+        let groupedImages = Dictionary(grouping: scopedImages, by: \.id)
+        let duplicateIDs = Set(groupedImages.compactMap { $0.value.count > 1 ? $0.key : nil })
+        let usableImages = scopedImages.filter { !duplicateIDs.contains($0.id) && WindowMatcher.valid($0.frame) }
+        let imageByID = Dictionary(uniqueKeysWithValues: usableImages.map { ($0.id, $0) })
+
+        // This is a complete pair of snapshots. Drop only evidence contradicted
+        // by either inventory; preserve it across partial or failed reads above.
+        let liveIdentities = Set(scopedWindows.map(\.identity))
+        let liveGraphics = Set(imageByID.keys)
+        associations = associations.filter {
+            $0.key.instance != instance || (liveIdentities.contains($0.key) && liveGraphics.contains($0.value))
+        }
+
+        let uniqueWindows = Dictionary(grouping: scopedWindows, by: \.identity).compactMap { _, values in
+            values.first
+        }
+        let identitiesBySavedID = Dictionary(grouping: uniqueWindows.compactMap { window -> (WindowIdentity, CGWindowID)? in
+            guard let id = associations[window.identity], imageByID[id] != nil else { return nil }
+            return (window.identity, id)
+        }, by: { $0.1 })
+
+        var matched: [WindowIdentity: (CGWindowID, GraphicsMatchReason)] = [:]
+        var blockedIDs = Set<CGWindowID>()
+        var retainedConflicts = Set<WindowIdentity>()
+        for (id, owners) in identitiesBySavedID {
+            blockedIDs.insert(id)
+            guard owners.count == 1, let owner = owners.first else {
+                retainedConflicts.formUnion(owners.map { $0.0 })
+                continue
+            }
+            matched[owner.0] = (id, .retainedAssociation)
+        }
+
+        let availableWindows = uniqueWindows.filter { !matched.keys.contains($0.identity) }
+        let availableImages = usableImages.filter { !blockedIDs.contains($0.id) }
+        var candidates: [WindowIdentity: [CGWindowID]] = [:]
+        var candidateReasons: [WindowIdentity: GraphicsMatchReason] = [:]
+
+        for window in availableWindows {
+            guard let frame = window.frame, WindowMatcher.valid(frame) else {
+                candidates[window.identity] = []
+                continue
+            }
+            let sameFrame = availableImages.filter { $0.frame == frame }
+            let exact = sameFrame.filter {
+                !$0.title.isEmpty && !window.title.isEmpty && WindowMatcher.sameRawString($0.title, window.title)
+            }
+            let prefix = sameFrame.filter { WindowMatcher.rawPrefix($0.title, window.title) }
+            if !exact.isEmpty {
+                candidates[window.identity] = exact.map(\.id)
+                candidateReasons[window.identity] = .uniqueTitleAndGeometry
+            } else if !prefix.isEmpty {
+                candidates[window.identity] = prefix.map(\.id)
+                candidateReasons[window.identity] = .uniqueTitlePrefixAndGeometry
+            } else {
+                // Title may be absent, truncated in the middle, or temporarily
+                // stale. Geometry can stand alone only when unique on both sides.
+                candidates[window.identity] = sameFrame.map(\.id)
+                candidateReasons[window.identity] = .uniqueGeometry
+            }
+        }
+
+        for window in availableWindows {
+            let choices = candidates[window.identity] ?? []
+            guard choices.count == 1, let id = choices.first else { continue }
+            let claimants = candidates.filter { $0.key != window.identity && $0.value.contains(id) }
+            guard claimants.isEmpty else { continue }
+            matched[window.identity] = (id, candidateReasons[window.identity] ?? .uniqueGeometry)
+            associations[window.identity] = id
+        }
+
+        var result: [UUID: GraphicsResolution] = [:]
+        for window in windows {
+            guard window.instance == instance else {
+                result[window.id] = resolution(window, generation: generation, status: .semanticOnly,
+                                               reason: .noGraphicsWindows, candidates: [])
+                continue
+            }
+            if let (id, reason) = matched[window.identity] {
+                result[window.id] = resolution(window, generation: generation,
+                                               status: .confirmedGraphicsMatch(id), reason: reason,
+                                               candidates: [id])
+                continue
+            }
+            let choices = candidates[window.identity] ?? []
+            let duplicateCandidate = duplicateIDs.contains { duplicateID in
+                groupedImages[duplicateID, default: []].contains { $0.frame == window.frame }
+            }
+            let status: GraphicsMatchStatus
+            let reason: GraphicsMatchReason
+            if retainedConflicts.contains(window.identity) {
+                status = .ambiguous; reason = .sharedGraphicsCandidate
+            } else if window.frame.map(WindowMatcher.valid) != true {
+                status = .semanticOnly; reason = .invalidAXGeometry
+            } else if scopedImages.isEmpty {
+                status = .semanticOnly; reason = .noGraphicsWindows
+            } else if duplicateCandidate {
+                status = .ambiguous; reason = .duplicateGraphicsID
+            } else if choices.count > 1 {
+                status = .ambiguous; reason = .multipleGraphicsCandidates
+            } else if let id = choices.first,
+                      candidates.contains(where: { $0.key != window.identity && $0.value.contains(id) }) {
+                status = .ambiguous; reason = .sharedGraphicsCandidate
+            } else if choices.isEmpty {
+                status = .semanticOnly
+                if window.title.isEmpty { reason = .missingAXTitle }
+                else if scopedImages.contains(where: { WindowMatcher.sameRawString($0.title, window.title) || WindowMatcher.rawPrefix($0.title, window.title) }) {
+                    reason = .geometryMismatch
+                } else { reason = .titleMismatch }
+            } else {
+                status = .semanticOnly; reason = .geometryMismatch
+            }
+            result[window.id] = resolution(window, generation: generation, status: status,
+                                           reason: reason, candidates: choices)
+        }
+        return result
+    }
+
+    private func resolution(_ window: WindowReference, generation: UUID, status: GraphicsMatchStatus,
+                            reason: GraphicsMatchReason, candidates: [CGWindowID]) -> GraphicsResolution {
+        GraphicsResolution(identity: window.identity, observedRevision: window.stateRevision,
+                           associationGeneration: generation, status: status,
+                           reason: reason, candidateIDs: candidates)
     }
 }
 
