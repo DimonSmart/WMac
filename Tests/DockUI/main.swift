@@ -102,10 +102,16 @@ import AppKit
                 frame: reference.frame, lifecycle: reference.lifecycle, canClose: true)
             card.update(minimized)
             check(overlay.currentPlacement == nil, "\(mode): minimized window has no current outline")
-            check(!overlay.enabled && hit(center) === card.focusTarget,
-                  "\(mode): disabled selector does not swallow window selection")
-            check(!overlay.isInteractive && rect(picture) == expected && picture.layer?.borderWidth == 0,
-                  "\(mode): minimizing during hover restores clean preview")
+            card.updatePlacement(displays: [display])
+            card.show(NSImage(size: NSSize(width: 1200, height: 800)), cached: true)
+            check(overlay.enabled && hit(center) === overlay,
+                  "\(mode): minimized cached preview retains placement hit targets")
+            check(overlay.isInteractive && overlay.currentPlacement == nil && rect(picture) == expected &&
+                  picture.layer?.borderWidth == 0,
+                  "\(mode): minimized cached preview does not claim current window geometry")
+            card.invalidatePlacement()
+            check(!overlay.enabled && hit(center) === card.focusTarget && !overlay.isInteractive,
+                  "\(mode): unavailable AX state disables placement")
         }
     }
 

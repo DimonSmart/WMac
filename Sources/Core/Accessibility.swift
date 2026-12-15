@@ -327,6 +327,26 @@ struct AccessibilityBoundary: Sendable {
         }
         return nil
     }
+    var displayActive: @Sendable (UInt32) -> Bool = { CGDisplayIsActive($0) != 0 }
+    var writeArrangement: @Sendable (AXUIElement, CGRect, CGRect, () -> Bool) -> Bool = { element, current, target, valid in
+        AXUIElementSetMessagingTimeout(element, 0.5)
+        var canMove = DarwinBoolean(false), canResize = DarwinBoolean(false)
+        guard AXUIElementIsAttributeSettable(element, kAXPositionAttribute as CFString, &canMove) == .success,
+              AXUIElementIsAttributeSettable(element, kAXSizeAttribute as CFString, &canResize) == .success,
+              canMove.boolValue, canResize.boolValue else { return false }
+        var origin = target.origin, size = target.size
+        guard let position = AXValueCreate(.cgPoint, &origin),
+              let dimensions = AXValueCreate(.cgSize, &size), valid() else { return false }
+        // Growing at the old origin can be clamped to the remaining monitor area.
+        // Move first when growing, then resize and reassert the destination origin.
+        if target.width > current.width || target.height > current.height {
+            _ = AXUIElementSetAttributeValue(element, kAXPositionAttribute as CFString, position)
+        }
+        guard valid(),
+              AXUIElementSetAttributeValue(element, kAXSizeAttribute as CFString, dimensions) == .success,
+              valid() else { return false }
+        return AXUIElementSetAttributeValue(element, kAXPositionAttribute as CFString, position) == .success
+    }
     var isForeground: @MainActor @Sendable (InstanceID) -> Bool = { id in
         guard let app = NSWorkspace.shared.frontmostApplication else { return false }
         return app.processIdentifier == id.pid && !app.isTerminated && !app.isHidden
@@ -628,6 +648,79 @@ final class AccessibilityService: @unchecked Sendable {
             }
         }
     }
+    /// An explicit preview action first restores and focuses the exact window.
+    /// The target is computed from restored AX geometry, never from a cached image.
+    @MainActor func arrangeSelected(_ window: WindowReference, operation: WindowArrangement,
+                                    displays: () -> [WindowReservationDisplay]) async -> WindowActionResult {
+        let selection = await select(window)
+        guard selection.outcome == .restored else { return selection }
+        let identity = window.identity
+        func result(_ outcome: WindowActionResult.Outcome, _ message: String) -> WindowActionResult {
+            WindowActionResult(outcome: outcome, message: message, activationAccepted: selection.activationAccepted)
+        }
+        guard switching.insert(identity.instance).inserted else {
+            return result(.unavailable, "A window action for this instance is already in progress.")
+        }
+        defer { switching.remove(identity.instance) }
+
+        func focusedFrame() async -> CGRect? {
+            guard boundary.isForeground(identity.instance),
+                  case .windows(let windows, _) = await self.windows(for: identity.instance),
+                  boundary.isForeground(identity.instance),
+                  let exact = windows.first(where: { $0.identity == identity && $0.isFocused && !$0.isMinimized }),
+                  let frame = exact.frame else { return nil }
+            return frame
+        }
+        guard let current = await focusedFrame(),
+              let display = WindowReservationGeometry.bestDisplay(for: current, in: displays()),
+              let target = operation.targetFrame(current: current, workArea: display.available) else {
+            return result(.unavailable, "The restored window or its display geometry is unavailable.")
+        }
+        func displayIsCurrent() -> Bool {
+            displays().contains(display) && boundary.displayActive(display.id)
+        }
+
+        // AX acknowledgements are not geometry confirmation. Allow the application
+        // to settle, then retry once with the same absolute target and fresh identity.
+        for attempt in 0..<2 {
+            guard displayIsCurrent(), boundary.isForeground(identity.instance) else { break }
+            let written = await writeSelectedFrame(identity, target: target, displayID: display.id)
+            for observation in 0..<4 {
+                if observation > 0 { try? await Task.sleep(for: .milliseconds(100)) }
+                guard !Task.isCancelled, displayIsCurrent(), let actual = await focusedFrame() else {
+                    return result(.unavailable, "The selected window, focus or display changed during arrangement.")
+                }
+                if WindowReservationGeometry.approximatelyEqual(actual, target) {
+                    return result(.arranged, "Confirmed the selected window geometry and focus.")
+                }
+            }
+            windowActionLog.debug("pid=\(identity.instance.pid) arrangement attempt=\(attempt + 1) AX accepted=\(written) geometry unconfirmed")
+        }
+        return result(.unavailable, "The application did not reach the requested window geometry.")
+    }
+
+    private func writeSelectedFrame(_ identity: WindowIdentity, target: CGRect, displayID: UInt32) async -> Bool {
+        await withCheckedContinuation { continuation in
+            queue.async {
+                func valid() -> Bool {
+                    self.boundary.trusted() && self.boundary.live(identity.instance) && self.boundary.displayActive(displayID)
+                }
+                guard valid(), case .windows = self.refresh(identity.instance),
+                      let record = self.states[identity.instance]?.records.first(where: {
+                          $0.snapshot.identity == identity && $0.snapshot.isFocused && !$0.snapshot.isMinimized &&
+                          $0.snapshot.role == kAXWindowRole as String &&
+                          ($0.snapshot.subrole == nil || $0.snapshot.subrole == kAXStandardWindowSubrole as String)
+                      }), let current = record.snapshot.frame, valid() else {
+                    continuation.resume(returning: false); return
+                }
+                if WindowReservationGeometry.approximatelyEqual(current, target) {
+                    continuation.resume(returning: true); return
+                }
+                continuation.resume(returning: self.boundary.writeArrangement(record.element, current, target, valid))
+            }
+        }
+    }
+
     /// Conditional geometry write for the automatic reservation feature. Unlike
     /// arrange(), this may restore a previously adjusted, now-unfocused window.
     /// The current AX identity, process lifetime and expected frame are rechecked

@@ -423,26 +423,15 @@ final class WindowPreviewController {
     }
 
     private func operate(_ window: WindowReference, operation: WindowArrangement, capture: ButtonCapture) {
+        close()
         Task { @MainActor [weak self] in
             guard let self, self.runtime.valid(capture), capture.memberIDs.contains(window.instance),
                   capture.window == nil || capture.window?.identity == window.identity else { return }
-            guard case .windows(let windows, _) = await runtime.accessibility.windows(for: window.instance),
-                  let latest = windows.first(where: { $0.identity == window.identity }), runtime.valid(capture) else {
-                runtime.notify(tr("Window unavailable", "Окно недоступно")); return
-            }
-            guard let frame = latest.frame, !latest.isMinimized else {
-                runtime.notify(tr("Restore the window before arranging it", "Восстановите окно перед размещением")); return
-            }
-            guard let display = WindowReservationGeometry.bestDisplay(for: frame, in: connectedDisplays()) else {
-                runtime.notify(tr("Window display unavailable", "Монитор окна недоступен")); return
-            }
-            guard let target = operation.targetFrame(current: frame, workArea: display.available),
-                  runtime.valid(capture), connectedDisplays().contains(where: { $0.id == display.id }) else { return }
-            let changed = await runtime.accessibility.arrangeReservation(latest.instance, windowID: latest.id,
-                expected: frame, target: target, identity: latest.identity, targetDisplayID: display.id)
-            guard changed else {
+            let result = await runtime.accessibility.arrangeSelected(window, operation: operation,
+                                                                    displays: { self.connectedDisplays() })
+            if result.outcome != .arranged {
                 runtime.notify(tr("Could not arrange the selected window", "Не удалось разместить выбранное окно"),
-                               tr("Its identity, geometry, display or available Accessibility actions changed.", "Изменилась идентичность, геометрия, монитор или доступные действия окна.")); return
+                               result.message)
             }
         }
     }
@@ -779,11 +768,13 @@ final class WindowPreviewCard: NSView {
         }
     }
     private func updateControls(_ reference: WindowReference) {
-        placement.enabled = reference.frame != nil && !reference.isMinimized
-        if !placement.enabled { placement.currentPlacement = nil }
+        // A minimized window can be restored by an explicit placement action.
+        // Its old geometry must not be presented as a current placement.
+        placement.enabled = reference.isMinimized || reference.frame != nil
+        if !placement.enabled || reference.isMinimized { placement.currentPlacement = nil }
     }
     func updatePlacement(displays: [WindowReservationDisplay]) {
-        guard placement.enabled, let frame = windowReference.frame,
+        guard placement.enabled, !windowReference.isMinimized, let frame = windowReference.frame,
               let display = WindowReservationGeometry.bestDisplay(for: frame, in: displays) else {
             placement.currentPlacement = nil
             return

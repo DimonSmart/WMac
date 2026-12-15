@@ -252,6 +252,8 @@ final class ControlledAX: @unchecked Sendable {
     var readError: String?
     var reads = 0
     var activationRequests = 0
+    var arrangementWrites: [CGRect] = []
+    var ignoredArrangementWrites = 0
     var allCallsOffMain = true
     func edit(_ body: (ControlledAX) -> Void) { lock.lock(); defer { lock.unlock() }; body(self) }
     func boundary() -> AccessibilityBoundary {
@@ -291,17 +293,70 @@ final class ControlledAX: @unchecked Sendable {
                 let target = CFEqual(value.element, element)
                 return AXWindowValue(element: value.element, title: value.title,
                                      minimized: target ? action == .minimize : value.minimized,
-                                     focused: target && action == .restore, canMinimize: value.canMinimize)
+                                     focused: target && action == .restore, canMinimize: value.canMinimize,
+                                     frame: value.frame, role: value.role, subrole: value.subrole, canClose: value.canClose)
             }
             if self.delayedReads > 0 { self.pendingValues = updated }
             else { self.values = updated }
             return nil
         } }
+        boundary.displayActive = { _ in true }
+        boundary.writeArrangement = { element, _, target, valid in
+            guard valid() else { return false }
+            return self.lock.withLock {
+                self.allCallsOffMain = self.allCallsOffMain && !Thread.isMainThread
+                self.arrangementWrites.append(target)
+                if self.ignoredArrangementWrites > 0 { self.ignoredArrangementWrites -= 1; return true }
+                self.values = self.values.map { value in
+                    var updated = value
+                    if CFEqual(value.element, element) { updated.frame = target }
+                    return updated
+                }
+                return true
+            }
+        }
         boundary.activate = { _ in self.lock.withLock { self.activationRequests += 1; return self.alive && self.activation } }
         boundary.isForeground = { _ in self.lock.withLock { self.alive && self.activation && self.foreground } }
         return boundary
     }
 }
+let arrangementAX = ControlledAX()
+let arrangementInstance = fixture(900001, 1).id
+let arrangementArea = CGRect(x: 0, y: 0, width: 1600, height: 900)
+let arrangementHalf = CGRect(x: 800, y: 0, width: 800, height: 900)
+let arrangementDisplay = WindowReservationDisplay(id: 1, frame: arrangementArea, visible: arrangementArea,
+                                                 available: arrangementArea, appKitAvailable: arrangementArea)
+arrangementAX.edit {
+    $0.values = [
+        AXWindowValue(element: $0.first, title: "Same", minimized: true, focused: false, canMinimize: true,
+                      frame: arrangementHalf, role: kAXWindowRole as String),
+        AXWindowValue(element: $0.second, title: "Same", minimized: false, focused: true, canMinimize: true,
+                      frame: arrangementHalf, role: kAXWindowRole as String)
+    ]
+    $0.ignoredArrangementWrites = 1
+}
+let arrangementService = AccessibilityService(boundary: arrangementAX.boundary())
+if case .windows(let windows, _) = await arrangementService.windows(for: arrangementInstance) {
+    let maximized = await arrangementService.arrangeSelected(windows[0], operation: .maximize, displays: { [arrangementDisplay] })
+    check(maximized.outcome == .arranged && arrangementAX.lock.withLock {
+        !arrangementAX.values[0].minimized && arrangementAX.values[0].focused &&
+            arrangementAX.values[0].frame == arrangementArea && arrangementAX.values[1].frame == arrangementHalf &&
+            arrangementAX.arrangementWrites == [arrangementArea, arrangementArea] && arrangementAX.activationRequests == 1
+    }, "minimized exact window is restored, activated and maximized after one ineffective AX write")
+    let ordinary = await arrangementService.arrangeSelected(windows[1], operation: .left, displays: { [arrangementDisplay] })
+    check(ordinary.outcome == .arranged && arrangementAX.lock.withLock {
+        arrangementAX.values[1].focused && arrangementAX.values[1].frame == CGRect(x: 0, y: 0, width: 800, height: 900) &&
+            arrangementAX.values[0].frame == arrangementArea && arrangementAX.activationRequests == 2
+    }, "ordinary background window is activated and arranged without moving its sibling")
+    arrangementAX.edit { $0.ignoredArrangementWrites = 2 }
+    let ineffective = await arrangementService.arrangeSelected(windows[1], operation: .maximize, displays: { [arrangementDisplay] })
+    check(ineffective.outcome == .unavailable && arrangementAX.lock.withLock { arrangementAX.arrangementWrites.count == 5 },
+          "two ineffective writes never report successful placement or retry indefinitely")
+    arrangementAX.edit { $0.values.removeFirst() }
+    let vanished = await arrangementService.arrangeSelected(windows[0], operation: .maximize, displays: { [arrangementDisplay] })
+    check(vanished.outcome == .unavailable && arrangementAX.lock.withLock { arrangementAX.arrangementWrites.count == 5 },
+          "vanished exact window is never replaced by its sibling")
+} else { check(false, "arrangement fixture enumerates") }
 let controlled = ControlledAX()
 let confirmedUnknownSubrole = AXWindowElementFacts(index: 3, element: controlled.first,
                                                   role: kAXWindowRole as String, roleError: 0,
